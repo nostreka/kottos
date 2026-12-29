@@ -75,14 +75,41 @@ func runInit() (int, error) {
 		go forward(listener, net.JoinHostPort("127.0.0.1", strconv.Itoa(config.ForwardPort)))
 	}
 
+	// Pipe child stdout/stderr through an explicit *os.File pipe so cmd.Wait
+	// returns immediately when the main command exits even if a background child
+	// still holds stdout open.
+	logR, logW, err := os.Pipe()
+	if err != nil {
+		return 126, fmt.Errorf("create log pipe: %w", err)
+	}
 	logWriter := redact.NewLineWriter(os.Stdout, redact.New(config.RedactSecrets...))
-	defer func() { _ = logWriter.Close() }()
 
 	cmd := exec.Command(config.Command[0], config.Command[1:]...)
-	cmd.Stdout = logWriter
-	cmd.Stderr = logWriter
+	cmd.Stdout = logW
+	cmd.Stderr = logW
 	if err = cmd.Start(); err != nil {
+		_ = logW.Close()
+		_ = logR.Close()
 		return 127, err
+	}
+	_ = logW.Close()
+
+	copyDone := make(chan struct{})
+	go func() {
+		defer close(copyDone)
+		_, _ = io.Copy(logWriter, logR)
+	}()
+	drainLogs := func() {
+		select {
+		case <-copyDone:
+		case <-time.After(50 * time.Millisecond):
+		}
+		_ = logR.Close()
+		select {
+		case <-copyDone:
+		case <-time.After(20 * time.Millisecond):
+		}
+		_ = logWriter.Close()
 	}
 
 	waitDone := make(chan error, 1)
@@ -110,9 +137,11 @@ func runInit() (int, error) {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
 		}
+		drainLogs()
 		// Exiting PID 1 causes the kernel to SIGKILL any remaining processes in the namespace.
 		return 124, nil
 	}
+	drainLogs()
 
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {

@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -28,13 +31,15 @@ func TestEvidencePassingFailingRedactionAndExport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// App emits fake secrets on stdout/stderr, writes an artifact to $KOTTOS_ARTIFACTS, and sleeps.
+	// App emits fake secrets on stdout/stderr, writes artifacts to $KOTTOS_ARTIFACTS, and sleeps.
 	script := `
 echo "booting with raw env secret: $DEMO_API_TOKEN"
+echo "raw signing value: $SIGNING_KEY"
 echo "API_KEY=fake-secret-key-002"
 echo "Authorization: Bearer fake-bearer-token-003" >&2
 echo "db=postgres://tester:fake-db-pass-004@localhost:5432/app"
 printf "in-sandbox-result\n" > "$KOTTOS_ARTIFACTS/env-report.json"
+printf "sandbox log line with %s\n" "$SIGNING_KEY" > "$KOTTOS_ARTIFACTS/app.log"
 sleep 30
 `
 	profPath := filepath.Join(projectDir, "kottos.profile.json")
@@ -43,7 +48,8 @@ sleep 30
   "name": "evidence-demo",
   "command": ["sh", "-c", ` + mustJSONString(t, script) + `],
   "env": {
-    "DEMO_API_TOKEN": "fake-env-literal-secret-001"
+    "DEMO_API_TOKEN": "fake-env-literal-secret-001",
+    "SIGNING_KEY": "raw-signing-key-literal-007"
   },
   "permissions": {
     "tools": ["sleep"]
@@ -76,16 +82,16 @@ sleep 30
 	}
 	sessID := openRes.Session.ID
 
-	// Wait briefly for the shell script to flush its log and write $KOTTOS_ARTIFACTS/env-report.json.
+	// Wait briefly for the shell script to flush its log and write $KOTTOS_ARTIFACTS/app.log.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, err := os.Stat(filepath.Join(openRes.Session.ArtifactsDir, "env-report.json")); err == nil {
+		if _, err := os.Stat(filepath.Join(openRes.Session.ArtifactsDir, "app.log")); err == nil {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// Prepare a PNG screenshot and a text log artifact containing a fake secret marker.
+	// Prepare a PNG screenshot and a text log artifact containing a fake secret marker and raw profile token.
 	tmpArtifacts := t.TempDir()
 	pngBytes := []byte("\x89PNG\r\n\x1a\nfake-png-payload")
 	shotPath := filepath.Join(tmpArtifacts, "page.png")
@@ -93,14 +99,14 @@ sleep 30
 		t.Fatal(err)
 	}
 	extraLogPath := filepath.Join(tmpArtifacts, "runner.log")
-	if err := os.WriteFile(extraLogPath, []byte("step 1 ok\nSECRET_TOKEN=fake-artifact-secret-006\n"), 0o644); err != nil {
+	if err := os.WriteFile(extraLogPath, []byte("step 1 ok\nSECRET_TOKEN=fake-artifact-secret-006\nraw=fake-env-literal-secret-001\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	closeRes, err := mgr.CloseWithOptions(sessID, CloseOptions{
 		RequestID:   "req-ev-close-pass",
 		Outcome:     "pass",
-		Summary:     "verified login with password=fake-summary-secret-005",
+		Summary:     "verified login with password=fake-summary-secret-005 and bare fake-env-literal-secret-001",
 		Screenshots: []string{shotPath},
 		Artifacts:   []string{extraLogPath},
 	})
@@ -131,8 +137,8 @@ sleep 30
 	if report.Timings.ReadyAt == nil || report.Timings.ClosedAt == nil || report.Timings.EvidenceExpiresAt == nil {
 		t.Fatalf("missing timings: %+v", report.Timings)
 	}
-	if report.ScreenshotsCount != 1 || report.ArtifactsCount != 3 {
-		t.Fatalf("expected 1 screenshot and 3 total artifacts, got screenshots=%d total=%d (%+v)", report.ScreenshotsCount, report.ArtifactsCount, report.Artifacts)
+	if report.ScreenshotsCount != 1 || report.ArtifactsCount != 4 {
+		t.Fatalf("expected 1 screenshot and 4 total artifacts, got screenshots=%d total=%d (%+v)", report.ScreenshotsCount, report.ArtifactsCount, report.Artifacts)
 	}
 
 	// Check raw log file on disk, EvidenceLogs, and report JSON for secret leaks.
@@ -153,6 +159,7 @@ sleep 30
 		"fake-db-pass-004",
 		"fake-summary-secret-005",
 		"fake-artifact-secret-006",
+		"raw-signing-key-literal-007",
 	}
 	for _, secret := range forbidden {
 		if strings.Contains(string(rawLog), secret) {
@@ -175,18 +182,44 @@ sleep 30
 	if err != nil {
 		t.Fatalf("export dir: %v", err)
 	}
-	if dirRes.Format != "dir" || dirRes.FilesCount != 5 {
+	if dirRes.Format != "dir" || dirRes.FilesCount != 6 {
 		t.Fatalf("unexpected dir export result: %+v", dirRes)
+	}
+	// Exporting again into the same non-empty directory must be refused.
+	if _, err := mgr.ExportEvidence(sessID, exportDir); !errors.Is(err, ErrInvalidOption) {
+		t.Fatalf("expected ErrInvalidOption exporting into non-empty dir, got %v", err)
 	}
 	gotPNG, err := os.ReadFile(filepath.Join(exportDir, "artifacts", "screenshots", "page.png"))
 	if err != nil || !bytes.Equal(gotPNG, pngBytes) {
 		t.Fatalf("exported PNG mismatch: err=%v len=%d", err, len(gotPNG))
 	}
+	exportedAppLog, err := os.ReadFile(filepath.Join(exportDir, "artifacts", "app.log"))
+	if err != nil {
+		t.Fatalf("read exported app.log: %v", err)
+	}
+	if strings.Contains(string(exportedAppLog), "raw-signing-key-literal-007") {
+		t.Fatalf("exported app.log leaked SIGNING_KEY:\n%s", string(exportedAppLog))
+	}
+	// Verify report SHA256 and SizeBytes for app.log match the exported redacted bytes.
+	appLogDigest := sha256.Sum256(exportedAppLog)
+	appLogSHA := hex.EncodeToString(appLogDigest[:])
+	foundAppLog := false
+	for _, a := range report.Artifacts {
+		if a.Path == "app.log" {
+			foundAppLog = true
+			if a.SizeBytes != int64(len(exportedAppLog)) || a.SHA256 != appLogSHA {
+				t.Fatalf("app.log metadata mismatch: report=(%d, %s) exported=(%d, %s)", a.SizeBytes, a.SHA256, len(exportedAppLog), appLogSHA)
+			}
+		}
+	}
+	if !foundAppLog {
+		t.Fatalf("app.log missing from report artifacts")
+	}
 	exportedRunnerLog, err := os.ReadFile(filepath.Join(exportDir, "artifacts", "runner.log"))
 	if err != nil {
 		t.Fatalf("read exported runner.log: %v", err)
 	}
-	if strings.Contains(string(exportedRunnerLog), "fake-artifact-secret-006") {
+	if strings.Contains(string(exportedRunnerLog), "fake-artifact-secret-006") || strings.Contains(string(exportedRunnerLog), "fake-env-literal-secret-001") {
 		t.Fatalf("exported runner.log leaked secret:\n%s", string(exportedRunnerLog))
 	}
 
@@ -196,11 +229,11 @@ sleep 30
 	if err != nil {
 		t.Fatalf("export tar.gz: %v", err)
 	}
-	if tarRes.Format != "tar.gz" || tarRes.FilesCount != 5 {
+	if tarRes.Format != "tar.gz" || tarRes.FilesCount != 6 {
 		t.Fatalf("unexpected tar.gz export result: %+v", tarRes)
 	}
 	names := listTarGzEntries(t, archivePath)
-	for _, want := range []string{"report.json", "session.log", "artifacts/env-report.json", "artifacts/runner.log", "artifacts/screenshots/page.png"} {
+	for _, want := range []string{"report.json", "session.log", "artifacts/app.log", "artifacts/env-report.json", "artifacts/runner.log", "artifacts/screenshots/page.png"} {
 		if !names[want] {
 			t.Fatalf("archive missing %q; entries=%v", want, names)
 		}
@@ -392,6 +425,220 @@ VALUES ('ses_legacy1', 'closed', 'alice', 'demo', 1, '/tmp/p.json', 'req_legacy1
 	if sess.ID != "ses_legacy1" || sess.State != StateClosed {
 		t.Fatalf("unexpected migrated session: %+v", sess)
 	}
+	// Migrated old closed record must expire based on closed_at/updated_at instead of staying open forever.
+	if !sess.EvidenceExpired {
+		t.Fatalf("expected migrated old closed session to have expired evidence, got %+v", sess)
+	}
+	if _, err := mgr.Evidence("ses_legacy1"); !errors.Is(err, ErrEvidenceExpired) {
+		t.Fatalf("expected ErrEvidenceExpired on migrated old session, got %v", err)
+	}
+}
+
+func TestEvidenceReviewRegressions(t *testing.T) {
+	t.Run("exact sub-second evidence TTL from open and policy limit persisted on close", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "ttl-exact", "command": ["sh", "-c", "sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		policy := &sandbox.Policy{Version: sandbox.PolicyVersion, MaxEvidenceTTLSeconds: 5}
+		openRes, err := mgr.Open(context.Background(), OpenOptions{
+			Profile:     p,
+			Policy:      policy,
+			RequestID:   "req-exact-ttl",
+			EvidenceTTL: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		sessID := openRes.Session.ID
+
+		// Close WITHOUT repeating policy must still reject --evidence-ttl exceeding open's policy limit.
+		if _, err := mgr.CloseWithOptions(sessID, CloseOptions{
+			RequestID:   "req-close-denied",
+			EvidenceTTL: 10 * time.Second,
+		}); !errors.Is(err, sandbox.ErrDenied) {
+			t.Fatalf("expected ErrDenied enforcing persisted max_evidence_ttl_seconds, got %v", err)
+		}
+
+		// Close without overriding TTL uses the exact 200ms from open (not rounded to 1s).
+		if _, err := mgr.CloseWithOptions(sessID, CloseOptions{RequestID: "req-close-ok"}); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if _, err := mgr.Evidence(sessID); !errors.Is(err, ErrEvidenceExpired) {
+			t.Fatalf("expected exact 200ms open evidence TTL to expire within 300ms, got %v", err)
+		}
+	})
+
+	t.Run("auto-expired session counts evidence TTL from expires_at", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "auto-exp", "command": ["sh", "-c", "sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{
+			Profile:     p,
+			RequestID:   "req-auto-exp",
+			TTL:         150 * time.Millisecond,
+			EvidenceTTL: 150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		// Wait past both TTL and evidence TTL before the first read.
+		time.Sleep(450 * time.Millisecond)
+		if _, err := mgr.Evidence(openRes.Session.ID); !errors.Is(err, ErrEvidenceExpired) {
+			t.Fatalf("expected evidence to already be expired from expires_at, got %v", err)
+		}
+	})
+
+	t.Run("attach artifact from KOTTOS_VOLUME on close and idempotent repeat close", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "vol-attach", "command": ["sh", "-c", "echo vol-data > \"$KOTTOS_VOLUME/from-vol.txt\"; sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-vol-attach"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		volFile := filepath.Join(openRes.Session.VolumeDir, "from-vol.txt")
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(volFile); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// Close attaches file from KOTTOS_VOLUME before removing volume.
+		if _, err := mgr.CloseWithOptions(openRes.Session.ID, CloseOptions{
+			RequestID: "req-vol-close-1",
+			Outcome:   "pass",
+			Artifacts: []string{volFile},
+		}); err != nil {
+			t.Fatalf("close attaching volume file failed: %v", err)
+		}
+		rep, err := mgr.Evidence(openRes.Session.ID)
+		if err != nil || rep.ArtifactsCount != 1 {
+			t.Fatalf("expected 1 preserved artifact from volume, err=%v rep=%+v", err, rep)
+		}
+		// Repeat close with the now-deleted volume file must succeed with AlreadyClosed.
+		again, err := mgr.CloseWithOptions(openRes.Session.ID, CloseOptions{
+			RequestID: "req-vol-close-2",
+			Artifacts: []string{volFile},
+		})
+		if err != nil || !again.AlreadyClosed {
+			t.Fatalf("expected repeat close to return AlreadyClosed without error, err=%v res=%+v", err, again)
+		}
+	})
+
+	t.Run("FIFOs in overlay or artifacts do not block and are rejected by AddArtifacts", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		overlayDir := t.TempDir()
+		fifoInOverlay := filepath.Join(overlayDir, "pipe.fifo")
+		if err := syscall.Mkfifo(fifoInOverlay, 0o600); err != nil {
+			t.Skipf("mkfifo unsupported: %v", err)
+		}
+
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "fifo-test", "command": ["sh", "-c", "sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{
+			Profile:   p,
+			Overlay:   overlayDir,
+			RequestID: "req-fifo",
+		})
+		if err != nil {
+			t.Fatalf("open with FIFO in overlay failed: %v", err)
+		}
+		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+		// Put a FIFO inside the session's artifacts dir; Evidence must skip it without blocking.
+		fifoInArt := filepath.Join(openRes.Session.ArtifactsDir, "art.fifo")
+		if err := syscall.Mkfifo(fifoInArt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.Evidence(openRes.Session.ID); err != nil {
+			t.Fatalf("Evidence with FIFO in artifacts failed: %v", err)
+		}
+		// Explicitly attaching a FIFO must be rejected.
+		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{fifoInOverlay}, ArtifactKindArtifact); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("expected ErrInvalidArtifact for FIFO attachment, got %v", err)
+		}
+	})
+
+	t.Run("background child holding stdout does not hide immediate start failure", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "bg-fail", "command": ["sh", "-c", "sleep 30 & exit 1"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		_, err = mgr.Open(context.Background(), OpenOptions{
+			Profile:   p,
+			RequestID: "req-bg-fail",
+		})
+		if !errors.Is(err, ErrStartFailed) {
+			t.Fatalf("expected ErrStartFailed when main command exits 1 with background child holding stdout, got %v", err)
+		}
+	})
 }
 
 func mustJSONString(t *testing.T, s string) string {

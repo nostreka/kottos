@@ -91,9 +91,11 @@ type Session struct {
 	ReadyAt            *time.Time         `json:"ready_at,omitempty"`
 	Outcome            string             `json:"outcome,omitempty"`
 	Summary            string             `json:"summary,omitempty"`
-	EvidenceTTLSeconds int                `json:"evidence_ttl_seconds,omitempty"`
-	EvidenceExpiresAt  *time.Time         `json:"evidence_expires_at,omitempty"`
-	EvidenceExpired    bool               `json:"evidence_expired,omitempty"`
+	EvidenceTTLSeconds    int                `json:"evidence_ttl_seconds,omitempty"`
+	EvidenceTTLMS         int64              `json:"evidence_ttl_ms,omitempty"`
+	MaxEvidenceTTLSeconds int                `json:"max_evidence_ttl_seconds,omitempty"`
+	EvidenceExpiresAt     *time.Time         `json:"evidence_expires_at,omitempty"`
+	EvidenceExpired       bool               `json:"evidence_expired,omitempty"`
 }
 
 // OpenOptions configures Manager.Open.
@@ -327,6 +329,14 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	if evidenceTTLSeconds < 1 {
 		evidenceTTLSeconds = 1
 	}
+	evidenceTTLMS := evidenceTTL.Milliseconds()
+	if evidenceTTLMS < 1 {
+		evidenceTTLMS = 1
+	}
+	maxEvidenceTTLSeconds := 0
+	if opts.Policy != nil && opts.Policy.MaxEvidenceTTLSeconds > 0 {
+		maxEvidenceTTLSeconds = opts.Policy.MaxEvidenceTTLSeconds
+	}
 
 	var limits *profile.Resources
 	if r := plan.Resources(); r != (profile.Resources{}) {
@@ -337,31 +347,33 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	openerPID := os.Getpid()
 	openerTicks, _, _ := readProcStat(openerPID)
 	candidate := Session{
-		ID:                 sessionID,
-		State:              StateStarting,
-		Owner:              owner,
-		ProfileName:        opts.Profile.Name,
-		ProfileVersion:     opts.Profile.Version,
-		ProfileChannel:     opts.Profile.Channel,
-		ProfilePath:        opts.Profile.SourcePath,
-		WorkDir:            opts.Profile.ResolvedWorkdir,
-		VolumeDir:          volumeDir,
-		Network:            plan.Network(),
-		Overlay:            overlayAbs,
-		RequestID:          reqID,
-		PID:                openerPID,
-		BootID:             readBootID(),
-		LogPath:            logPath,
-		TTLSeconds:         ttlSeconds,
-		ExpiresAt:          &expiresAt,
-		Limits:             limits,
-		CreatedAt:          now,
-		UpdatedAt:          now,
-		KottosVersion:      opts.KottosVersion,
-		ProfileSHA256:      profileSHA256,
-		OverlaySHA256:      overlaySHA256,
-		ArtifactsDir:       artifactsDir,
-		EvidenceTTLSeconds: evidenceTTLSeconds,
+		ID:                    sessionID,
+		State:                 StateStarting,
+		Owner:                 owner,
+		ProfileName:           opts.Profile.Name,
+		ProfileVersion:        opts.Profile.Version,
+		ProfileChannel:        opts.Profile.Channel,
+		ProfilePath:           opts.Profile.SourcePath,
+		WorkDir:               opts.Profile.ResolvedWorkdir,
+		VolumeDir:             volumeDir,
+		Network:               plan.Network(),
+		Overlay:               overlayAbs,
+		RequestID:             reqID,
+		PID:                   openerPID,
+		BootID:                readBootID(),
+		LogPath:               logPath,
+		TTLSeconds:            ttlSeconds,
+		ExpiresAt:             &expiresAt,
+		Limits:                limits,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+		KottosVersion:         opts.KottosVersion,
+		ProfileSHA256:         profileSHA256,
+		OverlaySHA256:         overlaySHA256,
+		ArtifactsDir:          artifactsDir,
+		EvidenceTTLSeconds:    evidenceTTLSeconds,
+		EvidenceTTLMS:         evidenceTTLMS,
+		MaxEvidenceTTLSeconds: maxEvidenceTTLSeconds,
 
 		ProcessStartTicks: openerTicks,
 	}
@@ -572,23 +584,6 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 	if err != nil {
 		return nil, err
 	}
-	var overrideEvidenceTTL time.Duration
-	if opts.EvidenceTTL != 0 {
-		overrideEvidenceTTL, err = resolveEvidenceTTL(opts.EvidenceTTL, opts.Policy)
-		if err != nil {
-			return nil, err
-		}
-	}
-	// Validate artifact/screenshot paths before changing session state.
-	for _, p := range append(append([]string{}, opts.Artifacts...), opts.Screenshots...) {
-		info, statErr := os.Stat(p)
-		if statErr != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, p, statErr)
-		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("%w: %s is a directory (pass files)", ErrInvalidArtifact, p)
-		}
-	}
 
 	for {
 		stored, err := m.store.getSession(id)
@@ -613,32 +608,78 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 			if !abandoned {
 				return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
 			}
+		case StateStopped:
+			sess, err = m.expireEvidenceIfDue(sess)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		var overrideEvidenceTTL time.Duration
+		if opts.EvidenceTTL != 0 {
+			effectivePolicy := opts.Policy
+			if sess.MaxEvidenceTTLSeconds > 0 {
+				pCopy := sandbox.Policy{Version: sandbox.PolicyVersion}
+				if effectivePolicy != nil {
+					pCopy = *effectivePolicy
+				}
+				if pCopy.MaxEvidenceTTLSeconds == 0 || sess.MaxEvidenceTTLSeconds < pCopy.MaxEvidenceTTLSeconds {
+					pCopy.MaxEvidenceTTLSeconds = sess.MaxEvidenceTTLSeconds
+				}
+				effectivePolicy = &pCopy
+			}
+			overrideEvidenceTTL, err = resolveEvidenceTTL(opts.EvidenceTTL, effectivePolicy)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		redactor := m.sessionRedactor(sess)
+		now := time.Now().UTC()
+
+		if from == StateStarting {
 			m.terminateAbandoned(sess)
-			_ = os.Remove(m.logPath(sess.ID))
-			m.removeEvidence(sess.ID)
+			_ = removeFileIfExists(m.logPath(sess.ID))
+			_ = m.removeEvidence(sess.ID)
+			m.removeVolume(sess.ID)
 			// The request never got its environment, so it may be repeated.
 			sess.RequestID = "released_" + sess.ID
 			sess.LogPath = ""
 			sess.ArtifactsDir = ""
 			sess.EvidenceExpired = true
 			sess.PID, sess.BootID, sess.ProcessStartTicks = 0, "", 0
-		case StateRunning:
-			terminateSession(sess, 3*time.Second)
-		}
-		m.removeVolume(sess.ID)
+			sess.ClosedAt = &now
+		} else {
+			// Validate and copy attachments BEFORE terminating the process or removing
+			// the volume so files inside KOTTOS_VOLUME can be attached safely and copy
+			// errors leave the session state consistent.
+			if len(opts.Artifacts) > 0 || len(opts.Screenshots) > 0 {
+				if sess.EvidenceExpired {
+					return nil, fmt.Errorf("%w: evidence for session %s expired and was removed", ErrEvidenceExpired, sess.ID)
+				}
+				if err := validateRegularFiles(opts.Artifacts); err != nil {
+					return nil, err
+				}
+				if err := validateRegularFiles(opts.Screenshots); err != nil {
+					return nil, err
+				}
+				if len(opts.Artifacts) > 0 {
+					if _, err := m.attachFiles(sess.ID, opts.Artifacts, ArtifactKindArtifact, redactor); err != nil {
+						return nil, err
+					}
+				}
+				if len(opts.Screenshots) > 0 {
+					if _, err := m.attachFiles(sess.ID, opts.Screenshots, ArtifactKindScreenshot, redactor); err != nil {
+						return nil, err
+					}
+				}
+			}
 
-		now := time.Now().UTC()
-		if from != StateStarting {
-			if len(opts.Artifacts) > 0 {
-				if _, err := m.attachFiles(sess.ID, opts.Artifacts, ArtifactKindArtifact); err != nil {
-					return nil, err
-				}
+			if from == StateRunning {
+				terminateSession(sess, 3*time.Second)
 			}
-			if len(opts.Screenshots) > 0 {
-				if _, err := m.attachFiles(sess.ID, opts.Screenshots, ArtifactKindScreenshot); err != nil {
-					return nil, err
-				}
-			}
+			m.removeVolume(sess.ID)
+
 			if outcome != "" {
 				sess.Outcome = outcome
 			} else if sess.Outcome == "" {
@@ -649,26 +690,38 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 				}
 			}
 			if strings.TrimSpace(opts.Summary) != "" {
-				sess.Summary = redact.New().Text(strings.TrimSpace(opts.Summary))
+				sess.Summary = redactor.Text(strings.TrimSpace(opts.Summary))
 			}
-			evTTL := overrideEvidenceTTL
-			if evTTL == 0 {
-				evTTL = sessionEvidenceTTL(sess)
-			} else {
-				evSecs := int(math.Ceil(evTTL.Seconds()))
-				if evSecs < 1 {
-					evSecs = 1
+
+			if sess.ClosedAt == nil {
+				sess.ClosedAt = &now
+			}
+			if !sess.EvidenceExpired {
+				evTTL := overrideEvidenceTTL
+				if evTTL == 0 {
+					evTTL = sessionEvidenceTTL(sess)
+				} else {
+					evSecs := int(math.Ceil(evTTL.Seconds()))
+					if evSecs < 1 {
+						evSecs = 1
+					}
+					sess.EvidenceTTLSeconds = evSecs
+					evMS := evTTL.Milliseconds()
+					if evMS < 1 {
+						evMS = 1
+					}
+					sess.EvidenceTTLMS = evMS
 				}
-				sess.EvidenceTTLSeconds = evSecs
+				candidateExp := sess.ClosedAt.UTC().Add(evTTL)
+				if sess.EvidenceExpiresAt == nil || candidateExp.Before(*sess.EvidenceExpiresAt) {
+					sess.EvidenceExpiresAt = &candidateExp
+				}
 			}
-			evExp := now.Add(evTTL)
-			sess.EvidenceExpiresAt = &evExp
 		}
 
 		sess.State = StateClosed
 		sess.Slot = 0
 		sess.UpdatedAt = now
-		sess.ClosedAt = &now
 		if strings.TrimSpace(opts.RequestID) != "" {
 			sess.CloseRequestID = strings.TrimSpace(opts.RequestID)
 		}
@@ -677,6 +730,10 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 			return nil, fmt.Errorf("persist closed session: %w", err)
 		}
 		if saved {
+			sess, err = m.expireEvidenceIfDue(sess)
+			if err != nil {
+				return nil, err
+			}
 			return &CloseResult{Session: sess}, nil
 		}
 		// Another process ended the session meanwhile. Report what it recorded.
@@ -736,6 +793,7 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 	}
 
 	now := time.Now().UTC()
+	var endedAt time.Time
 	switch {
 	case s.ExpiresAt != nil && !now.Before(*s.ExpiresAt):
 		terminateSession(s, 2*time.Second)
@@ -743,18 +801,23 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 		if s.Outcome == "" {
 			s.Outcome = OutcomeExpired
 		}
-		s.ClosedAt = &now
+		endedAt = s.ExpiresAt.UTC()
+		if endedAt.After(now) {
+			endedAt = now
+		}
+		s.ClosedAt = &endedAt
 	case !isSessionGroupOwned(s):
 		s.State = StateStopped
 		if s.Outcome == "" {
 			s.Outcome = OutcomeFailed
 		}
-		s.ClosedAt = &now
+		endedAt = now
+		s.ClosedAt = &endedAt
 	default:
 		return s, nil
 	}
 	if s.EvidenceExpiresAt == nil {
-		evExp := now.Add(sessionEvidenceTTL(s))
+		evExp := endedAt.Add(sessionEvidenceTTL(s))
 		s.EvidenceExpiresAt = &evExp
 	}
 	m.removeVolume(s.ID)
@@ -775,18 +838,50 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 }
 
 func (m *Manager) expireEvidenceIfDue(s Session) (Session, error) {
-	if s.EvidenceExpired || s.EvidenceExpiresAt == nil {
+	if s.EvidenceExpired {
 		return s, nil
 	}
 	if s.State != StateClosed && s.State != StateExpired && s.State != StateStopped {
 		return s, nil
 	}
 	now := time.Now().UTC()
+	backfilled := false
+	if s.EvidenceExpiresAt == nil {
+		base := s.UpdatedAt.UTC()
+		if s.ClosedAt != nil && !s.ClosedAt.IsZero() {
+			base = s.ClosedAt.UTC()
+		}
+		if base.IsZero() {
+			base = s.CreatedAt.UTC()
+		}
+		evExp := base.Add(sessionEvidenceTTL(s))
+		s.EvidenceExpiresAt = &evExp
+		backfilled = true
+	}
 	if now.Before(*s.EvidenceExpiresAt) {
+		if backfilled {
+			saved, err := m.store.saveSession(s, s.State)
+			if err != nil {
+				return s, fmt.Errorf("persist evidence deadline %s: %w", s.ID, err)
+			}
+			if !saved {
+				latest, err := m.store.getSession(s.ID)
+				if err != nil {
+					return s, err
+				}
+				return *latest, nil
+			}
+		}
 		return s, nil
 	}
-	m.removeEvidence(s.ID)
-	_ = os.Remove(m.logPath(s.ID))
+	// Only mark evidence expired once every file on disk is actually removed,
+	// so transient removal failures are retried on the next access.
+	if err := m.removeEvidence(s.ID); err != nil {
+		return s, fmt.Errorf("remove expired evidence directory %s: %w", s.ID, err)
+	}
+	if err := removeFileIfExists(m.logPath(s.ID)); err != nil {
+		return s, fmt.Errorf("remove expired session log %s: %w", s.ID, err)
+	}
 	from := s.State
 	s.EvidenceExpired = true
 	s.LogPath = ""
@@ -824,15 +919,15 @@ func (m *Manager) checkStart(s Session) (Session, bool, error) {
 // that an interruption here can be recovered too.
 func (m *Manager) discardStart(id string) error {
 	m.removeVolume(id)
-	m.removeEvidence(id)
-	_ = os.Remove(m.logPath(id))
+	_ = m.removeEvidence(id)
+	_ = removeFileIfExists(m.logPath(id))
 	return m.store.deleteStarting(id)
 }
 
 // removeVolume deletes the volume of a session. The path comes from this state
 // directory and never from the record, which may have been copied from another.
 func (m *Manager) removeVolume(id string) {
-	removeDirForce(m.volumePath(id))
+	_ = removeDirForce(m.volumePath(id))
 }
 
 func (m *Manager) logPath(id string) string {
@@ -924,6 +1019,9 @@ func resolveEvidenceTTL(requested time.Duration, policy *sandbox.Policy) (time.D
 }
 
 func sessionEvidenceTTL(sess Session) time.Duration {
+	if sess.EvidenceTTLMS > 0 {
+		return time.Duration(sess.EvidenceTTLMS) * time.Millisecond
+	}
 	if sess.EvidenceTTLSeconds > 0 {
 		return time.Duration(sess.EvidenceTTLSeconds) * time.Second
 	}

@@ -130,11 +130,42 @@ func TestExtractSensitiveEnv(t *testing.T) {
 		"APP_GREETING": "hello",
 		"API_TOKEN":    "tok-123456",
 		"MY_SECRET":    "sec-abcdef",
+		"SIGNING_KEY":  "sig-99887766",
+		"MONKEY":       "not-a-secret",
 		"DEBUG_AUTH":   "true",
 		"SHORT_KEY":    "abc",
 	}
 	got := ExtractSensitiveEnv(env)
-	if len(got) != 2 || got[0] != "sec-abcdef" || got[1] != "tok-123456" {
+	if len(got) != 3 || got[0] != "sec-abcdef" || got[1] != "sig-99887766" || got[2] != "tok-123456" {
 		t.Fatalf("unexpected sensitive env extraction: %v", got)
+	}
+}
+
+func TestLineWriterOversizedLineDoesNotSplitSecret(t *testing.T) {
+	var dst bytes.Buffer
+	secret := "BOUNDARY_SECRET_MARKER_12345"
+	w := NewLineWriter(&dst, New(secret))
+
+	// Place the secret directly across the 64 KiB buffer boundary.
+	prefix := strings.Repeat("x", maxLineBuffer-10)
+	oversized := prefix + secret + "tail-data\n"
+	if _, err := w.Write([]byte(oversized)); err != nil {
+		t.Fatalf("write oversized: %v", err)
+	}
+	if _, err := w.Write([]byte("next normal line\n")); err != nil {
+		t.Fatalf("write normal: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	out := dst.String()
+	for _, frag := range []string{"BOUNDARY_SECRET", "MARKER_12345", secret, "tail-data"} {
+		if strings.Contains(out, frag) {
+			t.Fatalf("oversized line leaked %q:\n%s", frag, out)
+		}
+	}
+	if !strings.Contains(out, "next normal line\n") {
+		t.Fatalf("expected normal line after oversized line, got:\n%s", out)
 	}
 }

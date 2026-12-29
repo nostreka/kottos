@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nostreka/kottos/internal/profile"
 	"github.com/nostreka/kottos/internal/redact"
 )
 
@@ -174,7 +175,7 @@ func (m *Manager) EvidenceLogs(id string) (string, error) {
 	if sess.EvidenceExpired {
 		return "", fmt.Errorf("%w: evidence for session %s expired and was removed", ErrEvidenceExpired, sess.ID)
 	}
-	return m.readRedactedLog(sess.ID)
+	return m.readRedactedLog(*sess)
 }
 
 // AddArtifacts copies one or more files into the session's evidence artifacts directory.
@@ -196,7 +197,7 @@ func (m *Manager) AddArtifacts(id string, paths []string, kind string) ([]Artifa
 	if sess.State == StateStarting {
 		return nil, fmt.Errorf("%w: session %s is still starting", ErrSessionStarting, sess.ID)
 	}
-	return m.attachFiles(sess.ID, paths, normKind)
+	return m.attachFiles(sess.ID, paths, normKind, m.sessionRedactor(*sess))
 }
 
 // ExportEvidence writes the complete evidence bundle (report.json, session.log,
@@ -219,11 +220,12 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 		return nil, fmt.Errorf("%w: evidence for session %s expired and was removed", ErrEvidenceExpired, sess.ID)
 	}
 
+	redactor := m.sessionRedactor(*sess)
 	report, err := m.buildEvidenceReport(*sess)
 	if err != nil {
 		return nil, err
 	}
-	logText, err := m.readRedactedLog(sess.ID)
+	logText, err := m.readRedactedLog(*sess)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +237,7 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 
 	lower := strings.ToLower(absOut)
 	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
-		files, totalBytes, err := m.exportTarGz(sess.ID, absOut, reportJSON, []byte(logText), report.Artifacts)
+		files, totalBytes, err := m.exportTarGz(sess.ID, absOut, reportJSON, []byte(logText), report.Artifacts, redactor)
 		if err != nil {
 			return nil, err
 		}
@@ -248,7 +250,7 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 		}, nil
 	}
 
-	files, totalBytes, err := m.exportDir(sess.ID, absOut, reportJSON, []byte(logText), report.Artifacts)
+	files, totalBytes, err := m.exportDir(sess.ID, absOut, reportJSON, []byte(logText), report.Artifacts, redactor)
 	if err != nil {
 		return nil, err
 	}
@@ -261,8 +263,20 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 	}, nil
 }
 
+// sessionRedactor returns a Redactor seeded with the sensitive env values from
+// the session's profile file (without storing plaintext secrets in SQLite).
+func (m *Manager) sessionRedactor(sess Session) *redact.Redactor {
+	if strings.TrimSpace(sess.ProfilePath) != "" {
+		if p, err := profile.LoadFile(sess.ProfilePath); err == nil {
+			return redact.New(redact.ExtractSensitiveEnv(p.Env)...)
+		}
+	}
+	return redact.New()
+}
+
 func (m *Manager) buildEvidenceReport(sess Session) (*EvidenceReport, error) {
-	logText, err := m.readRedactedLog(sess.ID)
+	redactor := m.sessionRedactor(sess)
+	logText, err := m.readRedactedLog(sess)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +293,7 @@ func (m *Manager) buildEvidenceReport(sess Session) (*EvidenceReport, error) {
 	}
 	tail = strings.TrimSpace(tail)
 
-	artifacts, err := m.scanArtifacts(sess.ID)
+	artifacts, err := m.scanArtifacts(sess.ID, redactor)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +346,7 @@ func (m *Manager) buildEvidenceReport(sess Session) (*EvidenceReport, error) {
 		SessionID:      sess.ID,
 		State:          sess.State,
 		Outcome:        outcome,
-		Summary:        redact.New().Text(sess.Summary),
+		Summary:        redactor.Text(sess.Summary),
 		RequestID:      sess.RequestID,
 		CloseRequestID: sess.CloseRequestID,
 		Owner:          sess.Owner,
@@ -369,27 +383,33 @@ func (m *Manager) buildEvidenceReport(sess Session) (*EvidenceReport, error) {
 	return report, nil
 }
 
-func (m *Manager) readRedactedLog(id string) (string, error) {
-	data, err := os.ReadFile(m.logPath(id))
+func (m *Manager) readRedactedLog(sess Session) (string, error) {
+	data, err := os.ReadFile(m.logPath(sess.ID))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
 		return "", fmt.Errorf("read session log: %w", err)
 	}
-	return redact.New().Text(string(data)), nil
+	return m.sessionRedactor(sess).Text(string(data)), nil
 }
 
-func (m *Manager) attachFiles(id string, paths []string, kind string) ([]ArtifactInfo, error) {
-	// Validate all source files before copying any of them.
+func validateRegularFiles(paths []string) error {
 	for _, p := range paths {
 		info, err := os.Stat(p)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, p, err)
+			return fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, p, err)
 		}
-		if info.IsDir() {
-			return nil, fmt.Errorf("%w: %s is a directory (pass files)", ErrInvalidArtifact, p)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular file", ErrInvalidArtifact, p)
 		}
+	}
+	return nil
+}
+
+func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *redact.Redactor) ([]ArtifactInfo, error) {
+	if err := validateRegularFiles(paths); err != nil {
+		return nil, err
 	}
 
 	baseDir := m.artifactsPath(id)
@@ -408,14 +428,14 @@ func (m *Manager) attachFiles(id string, paths []string, kind string) ([]Artifac
 			return nil, fmt.Errorf("%w: invalid filename %q", ErrInvalidArtifact, src)
 		}
 		dst := uniqueFilePath(targetDir, name)
-		if err := copyArtifactFile(src, dst); err != nil {
+		if err := copyArtifactFile(src, dst, redactor); err != nil {
 			return nil, fmt.Errorf("copy artifact %s: %w", src, err)
 		}
 		rel, err := filepath.Rel(baseDir, dst)
 		if err != nil {
 			return nil, err
 		}
-		art, err := statArtifact(dst, filepath.ToSlash(rel))
+		art, err := statArtifact(dst, filepath.ToSlash(rel), redactor)
 		if err != nil {
 			return nil, err
 		}
@@ -424,7 +444,7 @@ func (m *Manager) attachFiles(id string, paths []string, kind string) ([]Artifac
 	return added, nil
 }
 
-func (m *Manager) scanArtifacts(id string) ([]ArtifactInfo, error) {
+func (m *Manager) scanArtifacts(id string, redactor *redact.Redactor) ([]ArtifactInfo, error) {
 	baseDir := m.artifactsPath(id)
 	if _, err := os.Stat(baseDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -441,15 +461,15 @@ func (m *Manager) scanArtifacts(id string) ([]ArtifactInfo, error) {
 		if d.IsDir() {
 			return nil
 		}
-		// Never follow symlinks outside the artifacts directory.
-		if d.Type()&os.ModeSymlink != 0 {
+		// Only regular files are collected; skip symlinks, FIFOs, sockets, and devices.
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(baseDir, path)
 		if err != nil {
 			return err
 		}
-		art, err := statArtifact(path, filepath.ToSlash(rel))
+		art, err := statArtifact(path, filepath.ToSlash(rel), redactor)
 		if err != nil {
 			return err
 		}
@@ -465,14 +485,33 @@ func (m *Manager) scanArtifacts(id string) ([]ArtifactInfo, error) {
 	return artifacts, nil
 }
 
-func statArtifact(fullPath, relPath string) (ArtifactInfo, error) {
+func statArtifact(fullPath, relPath string, redactor *redact.Redactor) (ArtifactInfo, error) {
 	info, err := os.Stat(fullPath)
 	if err != nil {
 		return ArtifactInfo{}, err
 	}
-	sum, err := hashFileSHA256(fullPath)
-	if err != nil {
-		return ArtifactInfo{}, err
+	var (
+		size int64
+		sum  string
+	)
+	if isTextArtifact(fullPath) {
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			return ArtifactInfo{}, err
+		}
+		if redactor == nil {
+			redactor = redact.New()
+		}
+		clean := []byte(redactor.Text(string(data)))
+		size = int64(len(clean))
+		digest := sha256.Sum256(clean)
+		sum = hex.EncodeToString(digest[:])
+	} else {
+		size = info.Size()
+		sum, err = hashFileSHA256(fullPath)
+		if err != nil {
+			return ArtifactInfo{}, err
+		}
 	}
 	ext := strings.ToLower(filepath.Ext(fullPath))
 	ct := mime.TypeByExtension(ext)
@@ -484,7 +523,7 @@ func statArtifact(fullPath, relPath string) (ArtifactInfo, error) {
 		Name:        filepath.Base(fullPath),
 		Kind:        kind,
 		Path:        relPath,
-		SizeBytes:   info.Size(),
+		SizeBytes:   size,
 		SHA256:      sum,
 		ContentType: ct,
 		ModifiedAt:  info.ModTime().UTC(),
@@ -512,13 +551,16 @@ func isTextArtifact(path string) bool {
 	}
 }
 
-func copyArtifactFile(src, dst string) error {
+func copyArtifactFile(src, dst string, redactor *redact.Redactor) error {
 	if isTextArtifact(src) {
 		data, err := os.ReadFile(src)
 		if err != nil {
 			return err
 		}
-		clean := redact.New().Text(string(data))
+		if redactor == nil {
+			redactor = redact.New()
+		}
+		clean := redactor.Text(string(data))
 		return os.WriteFile(dst, []byte(clean), 0o600)
 	}
 	in, err := os.Open(src)
@@ -553,7 +595,22 @@ func uniqueFilePath(dir, name string) string {
 	}
 }
 
-func (m *Manager) exportDir(id, outDir string, reportJSON, logBytes []byte, artifacts []ArtifactInfo) (int, int64, error) {
+func (m *Manager) exportDir(id, outDir string, reportJSON, logBytes []byte, artifacts []ArtifactInfo, redactor *redact.Redactor) (int, int64, error) {
+	if info, err := os.Stat(outDir); err == nil {
+		if !info.IsDir() {
+			return 0, 0, fmt.Errorf("%w: export path %s already exists and is not a directory", ErrInvalidOption, outDir)
+		}
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			return 0, 0, fmt.Errorf("read export directory: %w", err)
+		}
+		if len(entries) > 0 {
+			return 0, 0, fmt.Errorf("%w: export directory %s is not empty", ErrInvalidOption, outDir)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return 0, 0, fmt.Errorf("stat export directory: %w", err)
+	}
+
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return 0, 0, fmt.Errorf("create export directory: %w", err)
 	}
@@ -573,7 +630,7 @@ func (m *Manager) exportDir(id, outDir string, reportJSON, logBytes []byte, arti
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return 0, 0, fmt.Errorf("create artifact export directory: %w", err)
 		}
-		if err := copyArtifactFile(src, dst); err != nil {
+		if err := copyArtifactFile(src, dst, redactor); err != nil {
 			return 0, 0, fmt.Errorf("export artifact %s: %w", a.Path, err)
 		}
 		if info, err := os.Stat(dst); err == nil {
@@ -584,7 +641,7 @@ func (m *Manager) exportDir(id, outDir string, reportJSON, logBytes []byte, arti
 	return files, total, nil
 }
 
-func (m *Manager) exportTarGz(id, outFile string, reportJSON, logBytes []byte, artifacts []ArtifactInfo) (int, int64, error) {
+func (m *Manager) exportTarGz(id, outFile string, reportJSON, logBytes []byte, artifacts []ArtifactInfo, redactor *redact.Redactor) (int, int64, error) {
 	if err := os.MkdirAll(filepath.Dir(outFile), 0o755); err != nil {
 		return 0, 0, fmt.Errorf("create archive parent directory: %w", err)
 	}
@@ -627,6 +684,9 @@ func (m *Manager) exportTarGz(id, outFile string, reportJSON, logBytes []byte, a
 	files := 2
 	total := int64(len(reportJSON) + len(logBytes))
 
+	if redactor == nil {
+		redactor = redact.New()
+	}
 	baseDir := m.artifactsPath(id)
 	for _, a := range artifacts {
 		src := filepath.Join(baseDir, filepath.FromSlash(a.Path))
@@ -635,7 +695,7 @@ func (m *Manager) exportTarGz(id, outFile string, reportJSON, logBytes []byte, a
 			return cleanupOnErr(fmt.Errorf("read artifact %s: %w", a.Path, err))
 		}
 		if isTextArtifact(src) {
-			data = []byte(redact.New().Text(string(data)))
+			data = []byte(redactor.Text(string(data)))
 		}
 		if err := writeBytes("artifacts/"+a.Path, data); err != nil {
 			return cleanupOnErr(fmt.Errorf("write artifact %s to archive: %w", a.Path, err))
@@ -665,21 +725,30 @@ func (m *Manager) artifactsPath(id string) string {
 	return filepath.Join(m.evidenceDir(id), "artifacts")
 }
 
-func (m *Manager) removeEvidence(id string) {
-	removeDirForce(m.evidenceDir(id))
+func (m *Manager) removeEvidence(id string) error {
+	return removeDirForce(m.evidenceDir(id))
 }
 
-func removeDirForce(dir string) {
-	if os.RemoveAll(dir) == nil {
-		return
+func removeFileIfExists(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
+	return err
+}
+
+func removeDirForce(dir string) error {
+	err := os.RemoveAll(dir)
+	if err == nil {
+		return nil
+	}
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr == nil && entry.IsDir() {
 			_ = os.Chmod(path, 0o700)
 		}
 		return nil
 	})
-	_ = os.RemoveAll(dir)
+	return os.RemoveAll(dir)
 }
 
 func hashFileSHA256(path string) (string, error) {
@@ -695,14 +764,18 @@ func hashFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// hashPathSHA256 computes a deterministic SHA-256 digest of a file or directory
-// tree (skipping .git), bounded so huge overlays do not stall open.
+// hashPathSHA256 computes a deterministic SHA-256 digest of a regular file or
+// directory tree (skipping .git, symlinks, and special files), bounded so huge
+// overlays do not stall open.
 func hashPathSHA256(path string) string {
 	info, err := os.Stat(path)
 	if err != nil {
 		return ""
 	}
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return ""
+		}
 		sum, err := hashFileSHA256(path)
 		if err != nil {
 			return ""
@@ -731,7 +804,7 @@ func hashPathSHA256(path string) string {
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if len(entries) >= maxFiles {

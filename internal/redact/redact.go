@@ -23,8 +23,8 @@ var (
 	authHdrRe  = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*(?:bearer|basic|token)\s+)([^\s"',;]+)`)
 	bearerRe   = regexp.MustCompile(`(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{8,})`)
 
-	jsonKVRe = regexp.MustCompile(`(?i)("(?:[^"\\]*(?:secret|token|password|passwd|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credential|authorization)[^"\\]*)"\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`)
-	kvRe     = regexp.MustCompile(`(?i)(\b[A-Za-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credential)[A-Za-z0-9_.-]*\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"'&]+)`)
+	jsonKVRe = regexp.MustCompile(`(?i)("(?:[^"\\]*(?:secret|token|password|passwd|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credential|authorization|_key)[^"\\]*)"\s*:\s*)"([^"\\]*(?:\\.[^"\\]*)*)"`)
+	kvRe     = regexp.MustCompile(`(?i)(\b[A-Za-z0-9_.-]*(?:secret|token|password|passwd|pwd|api[_-]?key|apikey|private[_-]?key|access[_-]?key|credential|_key)[A-Za-z0-9_.-]*\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}"'&]+)`)
 
 	knownTokenPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
@@ -85,6 +85,9 @@ func New(secrets ...string) *Redactor {
 // IsSensitiveKey reports whether an environment variable or field name likely holds a secret.
 func IsSensitiveKey(name string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "KEY" || strings.HasSuffix(upper, "_KEY") {
+		return true
+	}
 	for _, part := range sensitiveKeyParts {
 		if strings.Contains(upper, part) {
 			return true
@@ -143,13 +146,15 @@ func (r *Redactor) Text(s string) string {
 const maxLineBuffer = 64 * 1024
 
 // LineWriter buffers writes line-by-line, redacts each line, and forwards it to dst.
-// It is safe for concurrent writes (for example when shared by stdout and stderr).
+// Lines exceeding maxLineBuffer are omitted in full so secrets cannot be split
+// across a buffer boundary. It is safe for concurrent writes.
 type LineWriter struct {
-	mu       sync.Mutex
-	dst      io.Writer
-	redactor *Redactor
-	buf      bytes.Buffer
-	inPEM    bool
+	mu         sync.Mutex
+	dst        io.Writer
+	redactor   *Redactor
+	buf        bytes.Buffer
+	inPEM      bool
+	discarding bool
 }
 
 // NewLineWriter wraps dst so secrets are redacted before bytes are written.
@@ -168,23 +173,50 @@ func (w *LineWriter) Write(p []byte) (int, error) {
 	total := len(p)
 	for len(p) > 0 {
 		idx := bytes.IndexByte(p, '\n')
+		if w.discarding {
+			if idx >= 0 {
+				w.discarding = false
+				p = p[idx+1:]
+				continue
+			}
+			return total, nil
+		}
 		if idx >= 0 {
-			w.buf.Write(p[:idx+1])
+			chunk := p[:idx+1]
 			p = p[idx+1:]
+			if w.buf.Len()+len(chunk) > maxLineBuffer {
+				w.buf.Reset()
+				if err := w.writeOversizedLocked(); err != nil {
+					return total - len(p), err
+				}
+				continue
+			}
+			w.buf.Write(chunk)
 			if err := w.flushLocked(); err != nil {
 				return total - len(p), err
 			}
 			continue
 		}
-		w.buf.Write(p)
-		p = nil
-		if w.buf.Len() >= maxLineBuffer {
-			if err := w.flushLocked(); err != nil {
+		if w.buf.Len()+len(p) >= maxLineBuffer {
+			w.buf.Reset()
+			w.discarding = true
+			if err := w.writeOversizedLocked(); err != nil {
 				return total, err
 			}
+			return total, nil
 		}
+		w.buf.Write(p)
+		p = nil
 	}
 	return total, nil
+}
+
+func (w *LineWriter) writeOversizedLocked() error {
+	if w.inPEM {
+		return nil
+	}
+	_, err := io.WriteString(w.dst, Placeholder+" (line omitted: exceeded buffer limit)\n")
+	return err
 }
 
 // Close flushes any buffered partial line. It does not close the underlying writer.

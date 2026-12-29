@@ -51,9 +51,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 	ready_at             TEXT NOT NULL DEFAULT '',
 	outcome              TEXT NOT NULL DEFAULT '',
 	summary              TEXT NOT NULL DEFAULT '',
-	evidence_ttl_seconds INTEGER NOT NULL DEFAULT 0,
-	evidence_expires_at  TEXT NOT NULL DEFAULT '',
-	evidence_expired     INTEGER NOT NULL DEFAULT 0
+	evidence_ttl_seconds     INTEGER NOT NULL DEFAULT 0,
+	evidence_ttl_ms          INTEGER NOT NULL DEFAULT 0,
+	max_evidence_ttl_seconds INTEGER NOT NULL DEFAULT 0,
+	evidence_expires_at      TEXT NOT NULL DEFAULT '',
+	evidence_expired         INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_slot
 	ON sessions(slot) WHERE slot IS NOT NULL;
@@ -66,7 +68,8 @@ const sessionColumns = `
 	ttl_seconds, expires_at, memory_mb, cpus, processes,
 	created_at, updated_at, closed_at,
 	kottos_version, profile_sha256, overlay_sha256, artifacts_dir,
-	ready_at, outcome, summary, evidence_ttl_seconds, evidence_expires_at, evidence_expired
+	ready_at, outcome, summary, evidence_ttl_seconds, evidence_ttl_ms, max_evidence_ttl_seconds,
+	evidence_expires_at, evidence_expired
 `
 
 type store struct {
@@ -471,7 +474,8 @@ INSERT INTO sessions (
 	ttl_seconds, expires_at, memory_mb, cpus, processes,
 	created_at, updated_at, closed_at,
 	kottos_version, profile_sha256, overlay_sha256, artifacts_dir,
-	ready_at, outcome, summary, evidence_ttl_seconds, evidence_expires_at, evidence_expired
+	ready_at, outcome, summary, evidence_ttl_seconds, evidence_ttl_ms, max_evidence_ttl_seconds,
+	evidence_expires_at, evidence_expired
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
@@ -479,7 +483,8 @@ INSERT INTO sessions (
 	?, ?, ?, ?, ?,
 	?, ?, ?,
 	?, ?, ?, ?,
-	?, ?, ?, ?, ?, ?
+	?, ?, ?, ?, ?, ?,
+	?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	slot = excluded.slot,
 	state = excluded.state,
@@ -517,6 +522,8 @@ INSERT INTO sessions (
 	outcome = excluded.outcome,
 	summary = excluded.summary,
 	evidence_ttl_seconds = excluded.evidence_ttl_seconds,
+	evidence_ttl_ms = excluded.evidence_ttl_ms,
+	max_evidence_ttl_seconds = excluded.max_evidence_ttl_seconds,
 	evidence_expires_at = excluded.evidence_expires_at,
 	evidence_expired = excluded.evidence_expired
 `,
@@ -526,7 +533,8 @@ INSERT INTO sessions (
 		sess.TTLSeconds, expiresAt, memMB, cpus, procs,
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano), sess.UpdatedAt.UTC().Format(time.RFC3339Nano), closedAt,
 		sess.KottosVersion, sess.ProfileSHA256, sess.OverlaySHA256, sess.ArtifactsDir,
-		readyAt, sess.Outcome, sess.Summary, sess.EvidenceTTLSeconds, evidenceExpiresAt, evidenceExpired,
+		readyAt, sess.Outcome, sess.Summary, sess.EvidenceTTLSeconds, sess.EvidenceTTLMS, sess.MaxEvidenceTTLSeconds,
+		evidenceExpiresAt, evidenceExpired,
 	)
 	return err
 }
@@ -570,6 +578,8 @@ func migrateSchema(db *sql.DB) error {
 		{"outcome", "TEXT NOT NULL DEFAULT ''"},
 		{"summary", "TEXT NOT NULL DEFAULT ''"},
 		{"evidence_ttl_seconds", "INTEGER NOT NULL DEFAULT 0"},
+		{"evidence_ttl_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"max_evidence_ttl_seconds", "INTEGER NOT NULL DEFAULT 0"},
 		{"evidence_expires_at", "TEXT NOT NULL DEFAULT ''"},
 		{"evidence_expired", "INTEGER NOT NULL DEFAULT 0"},
 	}
@@ -612,7 +622,8 @@ func scanSession(row rowScanner) (Session, error) {
 		&sess.TTLSeconds, &expiresStr, &memMB, &cpus, &procs,
 		&createdStr, &updatedStr, &closedStr,
 		&sess.KottosVersion, &sess.ProfileSHA256, &sess.OverlaySHA256, &sess.ArtifactsDir,
-		&readyStr, &sess.Outcome, &sess.Summary, &sess.EvidenceTTLSeconds, &evidenceExpiresStr, &evidenceExpiredInt,
+		&readyStr, &sess.Outcome, &sess.Summary, &sess.EvidenceTTLSeconds, &sess.EvidenceTTLMS, &sess.MaxEvidenceTTLSeconds,
+		&evidenceExpiresStr, &evidenceExpiredInt,
 	)
 	if err != nil {
 		return Session{}, err
