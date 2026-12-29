@@ -122,6 +122,21 @@ Kottos passes only `env` from the profile, a basic `PATH`, `HOME`, `TMPDIR` and 
 - `KOTTOS_OWNER`: Recorded session owner.
 - `KOTTOS_OVERLAY`: Resolved path passed to `--overlay`, when set.
 
+## Retries and recovery
+
+Pass your own `--request-id` to `open` to be able to repeat it safely, for example after a lost connection. What a repeated `open` with the same profile and overlay does depends on the first one:
+
+- still starting: waits for it and returns the same session with `"reused": true`,
+- running: returns the same session with `"reused": true`,
+- failed, timed out, canceled or killed while starting: starts again with a new session ID, also when you closed the interrupted session,
+- closed, expired or stopped after it had been running: fails with `request_id_conflict`. Use a new identifier for a new environment.
+
+An `open` that fails or is interrupted removes its processes, volume, log and slot. If `kottos` itself is killed or the machine restarts during `open`, the next `open`, `status` or `close` on the same state directory does this. After a restart, sessions that were running become `stopped`, and their volumes and slots are released.
+
+`close` can be repeated. Once a session has ended, it succeeds with `"already_closed": true`. While another process is still opening the session, `close` fails with `session_starting`.
+
+Recovery touches only processes that Kottos started for the session, and volumes in its own state directory that belong to a recorded session.
+
 ## CLI Output Contract
 
 All commands (`open`, `status`, `close`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
@@ -168,4 +183,4 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_not_found`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net"
 	"net/http"
@@ -52,6 +53,8 @@ var (
 )
 
 // Session is the persisted record for a local Kottos environment instance.
+// While State is starting, PID, BootID and ProcessStartTicks identify the
+// process that runs Open. Afterwards they identify the environment.
 type Session struct {
 	ID                string             `json:"id"`
 	Slot              int                `json:"slot,omitempty"`
@@ -270,11 +273,6 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		return nil, err
 	}
 
-	// Reap expired or externally stopped sessions so their slots are available.
-	if err := m.reconcileAll(); err != nil {
-		return nil, err
-	}
-
 	sessionID, err := NewID("ses", 6)
 	if err != nil {
 		return nil, err
@@ -296,6 +294,8 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		limits = &rCopy
 	}
 
+	openerPID := os.Getpid()
+	openerTicks, _, _ := readProcStat(openerPID)
 	candidate := Session{
 		ID:             sessionID,
 		State:          StateStarting,
@@ -309,15 +309,19 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		Network:        plan.Network(),
 		Overlay:        overlayAbs,
 		RequestID:      reqID,
+		PID:            openerPID,
+		BootID:         readBootID(),
 		LogPath:        logPath,
 		TTLSeconds:     ttlSeconds,
 		ExpiresAt:      &expiresAt,
 		Limits:         limits,
 		CreatedAt:      now,
 		UpdatedAt:      now,
+
+		ProcessStartTicks: openerTicks,
 	}
 
-	res, err := m.store.reserveSlot(ctx, candidate, maxSlots)
+	res, err := m.reserve(ctx, candidate, maxSlots)
 	if err != nil {
 		return nil, err
 	}
@@ -327,9 +331,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	slot := res.Session.Slot
 
 	releaseReservation := func() {
-		_ = m.store.deleteSession(sessionID)
-		_ = os.RemoveAll(volumeDir)
-		_ = os.Remove(logPath)
+		_ = m.discardStart(sessionID)
 	}
 
 	if err := os.MkdirAll(volumeDir, 0o700); err != nil {
@@ -444,9 +446,14 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	sess.ExpiresAt = &expiresAt
 	sess.UpdatedAt = readyAt
 
-	if err := m.saveSession(sess); err != nil {
+	saved, err := m.store.saveSession(sess, StateStarting)
+	if err != nil {
 		cleanup()
 		return nil, fmt.Errorf("persist session: %w", err)
+	}
+	if !saved {
+		cleanup()
+		return nil, fmt.Errorf("%w: session %s was closed while it was starting", ErrStartFailed, sessionID)
 	}
 
 	return &OpenResult{Session: sess}, nil
@@ -458,9 +465,9 @@ func (m *Manager) Get(id string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	reconciled, changed := m.reconcile(*sess)
-	if changed {
-		_ = m.saveSession(reconciled)
+	reconciled, err := m.reconcile(*sess)
+	if err != nil {
+		return nil, err
 	}
 	return &reconciled, nil
 }
@@ -474,9 +481,12 @@ func (m *Manager) List(includeClosed bool) ([]Session, error) {
 
 	sessions := make([]Session, 0, len(all))
 	for _, sess := range all {
-		reconciled, changed := m.reconcile(sess)
-		if changed {
-			_ = m.saveSession(reconciled)
+		reconciled, err := m.reconcile(sess)
+		if errors.Is(err, ErrSessionNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		if !includeClosed && (reconciled.State == StateClosed || reconciled.State == StateExpired) {
 			continue
@@ -495,45 +505,73 @@ func (m *Manager) List(includeClosed bool) ([]Session, error) {
 
 // Close stops the session's process group, cleans up its volume, releases its slot, and marks the session closed.
 func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
-	sess, err := m.store.getSession(id)
-	if err != nil {
-		return nil, err
-	}
-	if sess.State == StateClosed || sess.State == StateExpired {
-		if sess.VolumeDir != "" {
-			_ = os.RemoveAll(sess.VolumeDir)
+	for {
+		stored, err := m.store.getSession(id)
+		if err != nil {
+			return nil, err
 		}
-		return &CloseResult{Session: *sess, AlreadyClosed: true}, nil
-	}
-	if sess.State == StateStarting {
-		return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
-	}
-
-	if sess.State == StateRunning && isSessionGroupOwned(*sess) {
-		pgid := sess.PGID
-		if pgid <= 0 {
-			pgid = sess.PID
+		sess, abandoned, err := m.checkStart(*stored)
+		if err != nil {
+			return nil, err
 		}
-		terminateProcessGroup(pgid, 3*time.Second)
-	}
 
-	if sess.VolumeDir != "" {
-		_ = os.RemoveAll(sess.VolumeDir)
-	}
+		from := sess.State
+		switch from {
+		case StateClosed, StateExpired:
+			m.removeVolume(sess.ID)
+			return &CloseResult{Session: sess, AlreadyClosed: true}, nil
+		case StateStarting:
+			if !abandoned {
+				return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
+			}
+			m.terminateAbandoned(sess)
+			_ = os.Remove(m.logPath(sess.ID))
+			// The request never got its environment, so it may be repeated.
+			sess.RequestID = "released_" + sess.ID
+			sess.LogPath = ""
+			sess.PID, sess.BootID, sess.ProcessStartTicks = 0, "", 0
+		case StateRunning:
+			terminateSession(sess, 3*time.Second)
+		}
+		m.removeVolume(sess.ID)
 
-	now := time.Now().UTC()
-	sess.State = StateClosed
-	sess.Slot = 0
-	sess.UpdatedAt = now
-	sess.ClosedAt = &now
-	if strings.TrimSpace(requestID) != "" {
-		sess.CloseRequestID = strings.TrimSpace(requestID)
+		now := time.Now().UTC()
+		sess.State = StateClosed
+		sess.Slot = 0
+		sess.UpdatedAt = now
+		sess.ClosedAt = &now
+		if strings.TrimSpace(requestID) != "" {
+			sess.CloseRequestID = strings.TrimSpace(requestID)
+		}
+		saved, err := m.store.saveSession(sess, from)
+		if err != nil {
+			return nil, fmt.Errorf("persist closed session: %w", err)
+		}
+		if saved {
+			return &CloseResult{Session: sess}, nil
+		}
+		// Another process ended the session meanwhile. Report what it recorded.
 	}
+}
 
-	if err := m.saveSession(*sess); err != nil {
-		return nil, fmt.Errorf("persist closed session: %w", err)
+// reserve claims a slot for candidate. When the same request is already being
+// opened elsewhere, it waits for that result instead of starting a duplicate.
+func (m *Manager) reserve(ctx context.Context, candidate Session, maxSlots int) (reserveResult, error) {
+	for {
+		// Reap expired, stopped or abandoned sessions so their slots are available.
+		if err := m.reconcileAll(); err != nil {
+			return reserveResult{}, err
+		}
+		res, err := m.store.reserveSlot(ctx, candidate, maxSlots)
+		if !errors.Is(err, ErrSessionStarting) {
+			return res, err
+		}
+		select {
+		case <-ctx.Done():
+			return reserveResult{}, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	return &CloseResult{Session: *sess}, nil
 }
 
 func (m *Manager) reconcileAll() error {
@@ -542,45 +580,97 @@ func (m *Manager) reconcileAll() error {
 		return err
 	}
 	for _, sess := range all {
-		if reconciled, changed := m.reconcile(sess); changed {
-			_ = m.saveSession(reconciled)
+		if _, err := m.reconcile(sess); err != nil && !errors.Is(err, ErrSessionNotFound) {
+			return err
 		}
 	}
 	return nil
 }
 
-func (m *Manager) reconcile(s Session) (Session, bool) {
+// reconcile updates the record of s to what is true on this machine and returns
+// it. A start whose opener is gone is undone like any other failed start, and
+// reported as ErrSessionNotFound.
+func (m *Manager) reconcile(s Session) (Session, error) {
+	s, abandoned, err := m.checkStart(s)
+	if err != nil {
+		return s, err
+	}
+	if abandoned {
+		m.terminateAbandoned(s)
+		if err := m.discardStart(s.ID); err != nil {
+			return s, fmt.Errorf("discard abandoned session %s: %w", s.ID, err)
+		}
+		return s, fmt.Errorf("%w: %q was interrupted while starting and has been cleaned up", ErrSessionNotFound, s.ID)
+	}
 	if s.State != StateRunning {
-		return s, false
+		return s, nil
 	}
+
 	now := time.Now().UTC()
-	if s.ExpiresAt != nil && !now.Before(*s.ExpiresAt) {
-		if isSessionGroupOwned(s) {
-			pgid := s.PGID
-			if pgid <= 0 {
-				pgid = s.PID
-			}
-			terminateProcessGroup(pgid, 2*time.Second)
-		}
-		if s.VolumeDir != "" {
-			_ = os.RemoveAll(s.VolumeDir)
-		}
+	switch {
+	case s.ExpiresAt != nil && !now.Before(*s.ExpiresAt):
+		terminateSession(s, 2*time.Second)
 		s.State = StateExpired
-		s.Slot = 0
-		s.UpdatedAt = now
 		s.ClosedAt = &now
-		return s, true
-	}
-	if !isSessionGroupOwned(s) {
-		if s.VolumeDir != "" {
-			_ = os.RemoveAll(s.VolumeDir)
-		}
+	case !isSessionGroupOwned(s):
 		s.State = StateStopped
-		s.Slot = 0
-		s.UpdatedAt = now
-		return s, true
+	default:
+		return s, nil
 	}
-	return s, false
+	m.removeVolume(s.ID)
+	s.Slot = 0
+	s.UpdatedAt = now
+	saved, err := m.store.saveSession(s, StateRunning)
+	if err != nil {
+		return s, fmt.Errorf("persist session %s: %w", s.ID, err)
+	}
+	if !saved {
+		latest, err := m.store.getSession(s.ID)
+		if err != nil {
+			return s, err
+		}
+		return *latest, nil
+	}
+	return s, nil
+}
+
+// checkStart reports whether s was abandoned: it is still starting, but the
+// process that opened it is gone. It returns the current record, because an
+// opener also exits right after it has recorded a successful start.
+func (m *Manager) checkStart(s Session) (Session, bool, error) {
+	if s.State != StateStarting || isOpenerAlive(s) {
+		return s, false, nil
+	}
+	latest, err := m.store.getSession(s.ID)
+	if err != nil {
+		return s, false, err
+	}
+	return *latest, latest.State == StateStarting, nil
+}
+
+// discardStart removes what an unfinished start left. The record goes last, so
+// that an interruption here can be recovered too.
+func (m *Manager) discardStart(id string) error {
+	m.removeVolume(id)
+	_ = os.Remove(m.logPath(id))
+	return m.store.deleteStarting(id)
+}
+
+// removeVolume deletes the volume of a session. The path comes from this state
+// directory and never from the record, which may have been copied from another.
+func (m *Manager) removeVolume(id string) {
+	dir := m.volumePath(id)
+	if os.RemoveAll(dir) == nil {
+		return
+	}
+	// Tools such as the Go module cache leave read-only directories.
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			_ = os.Chmod(path, 0o700)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(dir)
 }
 
 func (m *Manager) logPath(id string) string {
@@ -589,10 +679,6 @@ func (m *Manager) logPath(id string) string {
 
 func (m *Manager) volumePath(id string) string {
 	return filepath.Join(m.StateDir, "volumes", id)
-}
-
-func (m *Manager) saveSession(sess Session) error {
-	return m.store.saveSession(sess)
 }
 
 func resolveOwner(requested string) (string, error) {
@@ -777,21 +863,35 @@ func readBootID() string {
 	return strings.TrimSpace(string(data))
 }
 
+// isOpenerAlive reports whether the process that is starting sess still runs.
+func isOpenerAlive(sess Session) bool {
+	if sess.BootID != readBootID() {
+		return false
+	}
+	ticks, _, ok := readProcStat(sess.PID)
+	return ok && ticks == sess.ProcessStartTicks
+}
+
+// procStatFields returns the fields of /proc/<pid>/stat from the state onward.
+func procStatFields(pid int) []string {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return nil
+	}
+	raw := string(data)
+	closeParen := strings.LastIndexByte(raw, ')')
+	if closeParen < 0 || closeParen+2 >= len(raw) {
+		return nil
+	}
+	return strings.Fields(raw[closeParen+2:])
+}
+
 // readProcStat returns (starttimeTicks, pgrp, ok) for a non-zombie process in /proc.
 func readProcStat(pid int) (uint64, int, bool) {
 	if pid <= 0 {
 		return 0, 0, false
 	}
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 0, 0, false
-	}
-	raw := string(data)
-	closeParen := strings.LastIndexByte(raw, ')')
-	if closeParen < 0 || closeParen+2 >= len(raw) {
-		return 0, 0, false
-	}
-	fields := strings.Fields(raw[closeParen+2:])
+	fields := procStatFields(pid)
 	if len(fields) <= 19 {
 		return 0, 0, false
 	}
@@ -844,6 +944,59 @@ func procHasEnv(pid int, exactEntry string) bool {
 	}
 	for _, item := range strings.Split(string(data), "\x00") {
 		if item == exactEntry {
+			return true
+		}
+	}
+	return false
+}
+
+// terminateSession stops the environment of a running session.
+func terminateSession(sess Session, grace time.Duration) {
+	if !isSessionGroupOwned(sess) {
+		return
+	}
+	pgid := sess.PGID
+	if pgid <= 0 {
+		pgid = sess.PID
+	}
+	terminateProcessGroup(pgid, grace)
+}
+
+// terminateAbandoned stops the environment of an abandoned start, whose process
+// was never recorded. Plan.Start gives it an OS session of its own, tags it with
+// the session ID and connects its output to the log. Anyone can set the variable,
+// so only the open log proves that a process belongs to the environment.
+func (m *Manager) terminateAbandoned(sess Session) {
+	if sess.BootID != "" && sess.BootID != readBootID() {
+		return // Nothing survives a restart.
+	}
+	log, err := os.Stat(m.logPath(sess.ID))
+	if err != nil {
+		return // The log is created before the environment starts.
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || !procHasEnv(pid, sessionEnv(sess.ID)) || !procWritesTo(pid, log) {
+			continue
+		}
+		fields := procStatFields(pid)
+		if len(fields) < 4 || fields[2] != fields[3] {
+			continue
+		}
+		if pgid, err := strconv.Atoi(fields[2]); err == nil {
+			terminateProcessGroup(pgid, 2*time.Second)
+		}
+	}
+}
+
+// procWritesTo reports whether stdout or stderr of a process is the given file.
+func procWritesTo(pid int, file fs.FileInfo) bool {
+	for _, fd := range []int{1, 2} {
+		if info, err := os.Stat(fmt.Sprintf("/proc/%d/fd/%d", pid, fd)); err == nil && os.SameFile(info, file) {
 			return true
 		}
 	}
