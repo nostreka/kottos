@@ -99,15 +99,20 @@ func runInit() (int, error) {
 		defer close(copyDone)
 		_, _ = io.Copy(logWriter, logR)
 	}()
-	drainLogs := func() {
+	drainLogs := func(killChildren bool) {
+		if killChildren {
+			// Kill any remaining background processes in this PID namespace so they
+			// release inherited stdout/stderr descriptors and io.Copy reaches EOF.
+			_ = syscall.Kill(-1, syscall.SIGKILL)
+		}
 		select {
 		case <-copyDone:
-		case <-time.After(50 * time.Millisecond):
+		case <-time.After(5 * time.Second):
 		}
 		_ = logR.Close()
 		select {
 		case <-copyDone:
-		case <-time.After(20 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		}
 		_ = logWriter.Close()
 	}
@@ -137,11 +142,11 @@ func runInit() (int, error) {
 		case <-waitDone:
 		case <-time.After(2 * time.Second):
 		}
-		drainLogs()
+		drainLogs(true)
 		// Exiting PID 1 causes the kernel to SIGKILL any remaining processes in the namespace.
 		return 124, nil
 	}
-	drainLogs()
+	drainLogs(err != nil)
 
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {

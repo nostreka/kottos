@@ -678,6 +678,8 @@ func errorCode(err error) string {
 		return "evidence_expired"
 	case errors.Is(err, session.ErrInvalidArtifact):
 		return "invalid_artifact"
+	case errors.Is(err, session.ErrRedactionUnavailable):
+		return "redaction_unavailable"
 	case errors.Is(err, session.ErrRequestIDConflict):
 		return "request_id_conflict"
 	case errors.Is(err, session.ErrSessionStarting):

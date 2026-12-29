@@ -58,20 +58,30 @@ type Redactor struct {
 }
 
 // New constructs a Redactor that redacts the given literal values in addition
-// to built-in secret patterns.
+// to built-in secret patterns. Multi-line secrets also register each non-empty
+// line so line-oriented streaming redactors cannot leak individual lines.
 func New(secrets ...string) *Redactor {
 	seen := make(map[string]struct{}, len(secrets))
 	var literals []string
-	for _, s := range secrets {
+	add := func(s string) {
 		s = strings.TrimSpace(s)
 		if len(s) < 4 {
-			continue
+			return
 		}
 		if _, ok := seen[s]; ok {
-			continue
+			return
 		}
 		seen[s] = struct{}{}
 		literals = append(literals, s)
+	}
+	for _, s := range secrets {
+		add(s)
+		if strings.ContainsAny(s, "\r\n") {
+			normalized := strings.ReplaceAll(s, "\r\n", "\n")
+			for _, line := range strings.Split(normalized, "\n") {
+				add(line)
+			}
+		}
 	}
 	sort.Slice(literals, func(i, j int) bool {
 		if len(literals[i]) != len(literals[j]) {

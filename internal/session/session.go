@@ -554,7 +554,10 @@ func (m *Manager) List(includeClosed bool) ([]Session, error) {
 		if errors.Is(err, ErrSessionNotFound) {
 			continue
 		}
-		if err != nil {
+		if errors.Is(err, errEvidenceCleanup) {
+			// Leave EvidenceExpired=false so cleanup retries later; do not fail listing other sessions.
+			reconciled = sess
+		} else if err != nil {
 			return nil, err
 		}
 		if !includeClosed && (reconciled.State == StateClosed || reconciled.State == StateExpired) {
@@ -596,6 +599,7 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 		}
 
 		from := sess.State
+		now := time.Now().UTC()
 		switch from {
 		case StateClosed, StateExpired:
 			m.removeVolume(sess.ID)
@@ -607,6 +611,16 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 		case StateStarting:
 			if !abandoned {
 				return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
+			}
+		case StateRunning:
+			// If the session already exceeded its TTL before close was called,
+			// reconcile it first so ClosedAt and EvidenceExpiresAt count from ExpiresAt.
+			if sess.ExpiresAt != nil && !now.Before(*sess.ExpiresAt) {
+				reconciled, rerr := m.reconcile(sess)
+				if rerr != nil {
+					return nil, rerr
+				}
+				return &CloseResult{Session: reconciled, AlreadyClosed: true}, nil
 			}
 		case StateStopped:
 			sess, err = m.expireEvidenceIfDue(sess)
@@ -634,8 +648,7 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 			}
 		}
 
-		redactor := m.sessionRedactor(sess)
-		now := time.Now().UTC()
+		redactor, redactorOK := m.sessionRedactor(sess)
 
 		if from == StateStarting {
 			m.terminateAbandoned(sess)
@@ -652,19 +665,27 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 		} else {
 			// Validate and copy attachments BEFORE terminating the process or removing
 			// the volume so files inside KOTTOS_VOLUME can be attached safely and copy
-			// errors leave the session state consistent.
-			if len(opts.Artifacts) > 0 || len(opts.Screenshots) > 0 {
+			// errors leave the session state consistent. When the profile is missing or
+			// modified (!redactorOK), skip text log artifacts instead of leaking unredacted text.
+			var safeArtifacts []string
+			for _, p := range opts.Artifacts {
+				if !redactorOK && isTextArtifact(p) {
+					continue
+				}
+				safeArtifacts = append(safeArtifacts, p)
+			}
+			if len(safeArtifacts) > 0 || len(opts.Screenshots) > 0 {
 				if sess.EvidenceExpired {
 					return nil, fmt.Errorf("%w: evidence for session %s expired and was removed", ErrEvidenceExpired, sess.ID)
 				}
-				if err := validateRegularFiles(opts.Artifacts); err != nil {
+				if err := m.validateAttachSources(sess.ID, safeArtifacts); err != nil {
 					return nil, err
 				}
-				if err := validateRegularFiles(opts.Screenshots); err != nil {
+				if err := m.validateAttachSources(sess.ID, opts.Screenshots); err != nil {
 					return nil, err
 				}
-				if len(opts.Artifacts) > 0 {
-					if _, err := m.attachFiles(sess.ID, opts.Artifacts, ArtifactKindArtifact, redactor); err != nil {
+				if len(safeArtifacts) > 0 {
+					if _, err := m.attachFiles(sess.ID, safeArtifacts, ArtifactKindArtifact, redactor); err != nil {
 						return nil, err
 					}
 				}
@@ -690,7 +711,11 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 				}
 			}
 			if strings.TrimSpace(opts.Summary) != "" {
-				sess.Summary = redactor.Text(strings.TrimSpace(opts.Summary))
+				if redactorOK {
+					sess.Summary = redactor.Text(strings.TrimSpace(opts.Summary))
+				} else {
+					sess.Summary = redact.Placeholder
+				}
 			}
 
 			if sess.ClosedAt == nil {
@@ -766,7 +791,7 @@ func (m *Manager) reconcileAll() error {
 		return err
 	}
 	for _, sess := range all {
-		if _, err := m.reconcile(sess); err != nil && !errors.Is(err, ErrSessionNotFound) {
+		if _, err := m.reconcile(sess); err != nil && !errors.Is(err, ErrSessionNotFound) && !errors.Is(err, errEvidenceCleanup) {
 			return err
 		}
 	}
@@ -877,10 +902,10 @@ func (m *Manager) expireEvidenceIfDue(s Session) (Session, error) {
 	// Only mark evidence expired once every file on disk is actually removed,
 	// so transient removal failures are retried on the next access.
 	if err := m.removeEvidence(s.ID); err != nil {
-		return s, fmt.Errorf("remove expired evidence directory %s: %w", s.ID, err)
+		return s, fmt.Errorf("%w: remove expired evidence directory %s: %v", errEvidenceCleanup, s.ID, err)
 	}
 	if err := removeFileIfExists(m.logPath(s.ID)); err != nil {
-		return s, fmt.Errorf("remove expired session log %s: %w", s.ID, err)
+		return s, fmt.Errorf("%w: remove expired session log %s: %v", errEvidenceCleanup, s.ID, err)
 	}
 	from := s.State
 	s.EvidenceExpired = true

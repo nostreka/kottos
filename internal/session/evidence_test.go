@@ -639,6 +639,338 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("expected ErrStartFailed when main command exits 1 with background child holding stdout, got %v", err)
 		}
 	})
+
+	t.Run("deleted or modified profile does not leak bare secret in summary or text artifacts", func(t *testing.T) {
+		for _, mode := range []string{"deleted", "modified"} {
+			t.Run(mode, func(t *testing.T) {
+				stateDir := t.TempDir()
+				projectDir := t.TempDir()
+				profPath := filepath.Join(projectDir, "kottos.profile.json")
+				profJSON := `{
+  "version": 1,
+  "name": "prof-tamper",
+  "command": ["sh", "-c", "echo boot $DEMO_TOKEN; printf 'a.log bare-marker-991\n' > \"$KOTTOS_ARTIFACTS/a.log\"; sleep 30"],
+  "env": {"DEMO_TOKEN": "bare-marker-991"},
+  "permissions": {"tools": ["sleep"]}
+}`
+				if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				p, err := profile.LoadFile(profPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr, err := NewManager(stateDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.CloseStore()
+
+				openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-tamper-" + mode})
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				sessID := openRes.Session.ID
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := os.Stat(filepath.Join(openRes.Session.ArtifactsDir, "a.log")); err == nil {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+
+				if mode == "deleted" {
+					if err := os.Remove(profPath); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					modified := strings.ReplaceAll(profJSON, "bare-marker-991", "different-value")
+					if err := os.WriteFile(profPath, []byte(modified), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// Close must still stop the session and never persist the unredacted bare secret.
+				closeRes, err := mgr.CloseWithOptions(sessID, CloseOptions{
+					RequestID: "req-tamper-close-" + mode,
+					Outcome:   "fail",
+					Summary:   "used bare-marker-991",
+				})
+				if err != nil {
+					t.Fatalf("close after %s profile: %v", mode, err)
+				}
+				if closeRes.Session.State != StateClosed {
+					t.Fatalf("expected closed state, got %s", closeRes.Session.State)
+				}
+				if strings.Contains(closeRes.Session.Summary, "bare-marker-991") {
+					t.Fatalf("session summary leaked secret: %q", closeRes.Session.Summary)
+				}
+
+				rep, err := mgr.Evidence(sessID)
+				if err != nil {
+					t.Fatalf("evidence: %v", err)
+				}
+				repJSON, _ := json.Marshal(rep)
+				if strings.Contains(string(repJSON), "bare-marker-991") {
+					t.Fatalf("report leaked secret: %s", string(repJSON))
+				}
+				if rep.ArtifactsCount != 0 {
+					t.Fatalf("expected unverifiable a.log to be omitted, got artifacts=%+v", rep.Artifacts)
+				}
+				// session.log (already redacted at write time) remains available.
+				logs, err := mgr.EvidenceLogs(sessID)
+				if err != nil {
+					t.Fatalf("evidence logs: %v", err)
+				}
+				if strings.Contains(logs, "bare-marker-991") || !strings.Contains(logs, redact.Placeholder) {
+					t.Fatalf("unexpected logs: %q", logs)
+				}
+				// Explicitly adding a .log file must be refused with ErrRedactionUnavailable.
+				extraLog := filepath.Join(t.TempDir(), "extra.log")
+				if err := os.WriteFile(extraLog, []byte("bare-marker-991\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := mgr.AddArtifacts(sessID, []string{extraLog}, ArtifactKindArtifact); !errors.Is(err, ErrRedactionUnavailable) {
+					t.Fatalf("expected ErrRedactionUnavailable, got %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("close as first command after TTL expiry counts evidence from expires_at", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "late-close", "command": ["sh", "-c", "sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{
+			Profile:     p,
+			RequestID:   "req-late-close",
+			TTL:         200 * time.Millisecond,
+			EvidenceTTL: 200 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		// Wait past both TTL and evidence TTL, then call Close as the VERY FIRST command.
+		time.Sleep(550 * time.Millisecond)
+		closeRes, err := mgr.CloseWithOptions(openRes.Session.ID, CloseOptions{RequestID: "req-late-close-1"})
+		if err != nil {
+			t.Fatalf("late close: %v", err)
+		}
+		if closeRes.Session.State != StateExpired || !closeRes.Session.EvidenceExpired {
+			t.Fatalf("expected expired session and expired evidence on late close, got state=%s evidence_expired=%v", closeRes.Session.State, closeRes.Session.EvidenceExpired)
+		}
+	})
+
+	t.Run("symlinks planted by sandbox cannot redirect host writes or read host files", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		outsideDir := t.TempDir()
+		hostSecretFile := filepath.Join(outsideDir, "host-secret.txt")
+		if err := os.WriteFile(hostSecretFile, []byte("host-only-data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		script := "ln -s " + outsideDir + " \"$KOTTOS_ARTIFACTS/screenshots\"; " +
+			"ln -s " + filepath.Join(outsideDir, "planted") + " \"$KOTTOS_ARTIFACTS/run.bin\"; " +
+			"ln -s " + hostSecretFile + " \"$KOTTOS_VOLUME/leak.txt\"; " +
+			"sleep 30"
+		profJSON := `{"version": 1, "name": "symlink-escape", "command": ["sh", "-c", ` + mustJSONString(t, script) + `], "permissions": {"tools": ["ln", "sleep"]}}`
+		if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-symlink"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Lstat(filepath.Join(openRes.Session.VolumeDir, "leak.txt")); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// 1. Screenshot symlink planted at artifacts/screenshots must be rejected, nothing written outside.
+		shot := filepath.Join(t.TempDir(), "page.png")
+		if err := os.WriteFile(shot, []byte("\x89PNG\r\n\x1a\ndata"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{shot}, ArtifactKindScreenshot); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("expected ErrInvalidArtifact when screenshots is a symlink, got %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "page.png")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("screenshot escaped to outsideDir!")
+		}
+
+		// 2. Artifact symlink planted at artifacts/run.bin must NOT write to outsideDir/planted.
+		runBin := filepath.Join(t.TempDir(), "run.bin")
+		if err := os.WriteFile(runBin, []byte("bin-data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		added, err := mgr.AddArtifacts(openRes.Session.ID, []string{runBin}, ArtifactKindArtifact)
+		if err != nil {
+			t.Fatalf("attach run.bin should safely allocate unique file inside root, got %v", err)
+		}
+		if len(added) != 1 || added[0].Path == "run.bin" {
+			t.Fatalf("expected unique non-symlink path, got %+v", added)
+		}
+		if _, err := os.Stat(filepath.Join(outsideDir, "planted")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("artifact write followed symlink to outsideDir/planted!")
+		}
+
+		// 3. Symlink inside KOTTOS_VOLUME pointing to host file must be rejected.
+		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{filepath.Join(openRes.Session.VolumeDir, "leak.txt")}, ArtifactKindArtifact); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("expected ErrInvalidArtifact for escaping symlink in KOTTOS_VOLUME, got %v", err)
+		}
+	})
+
+	t.Run("full log drained on high-volume failure under CPU limit", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		script := "i=0; while [ $i -lt 3000 ]; do echo \"line-$i\"; i=$((i+1)); done; echo FINAL-ERROR; exit 1"
+		profWithCPU := `{"version": 1, "name": "burst-fail", "command": ["sh", "-c", ` + mustJSONString(t, script) + `], "permissions": {"resources": {"cpus": 0.25}}}`
+		if err := os.WriteFile(profPath, []byte(profWithCPU), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		res, err := mgr.Open(context.Background(), OpenOptions{
+			Profile:   p,
+			Policy:    &sandbox.Policy{Version: sandbox.PolicyVersion, Resources: profile.Resources{CPUs: 1}},
+			RequestID: "req-burst-fail",
+		})
+		if errors.Is(err, sandbox.ErrUnavailable) {
+			// Fallback without cgroup limit if host lacks delegated cpu controller.
+			profNoCPU := `{"version": 1, "name": "burst-fail", "command": ["sh", "-c", ` + mustJSONString(t, script) + `]}`
+			if err := os.WriteFile(profPath, []byte(profNoCPU), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			p, err = profile.LoadFile(profPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err = mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-burst-fail-nocpu"})
+		}
+		if err != nil {
+			if !errors.Is(err, ErrStartFailed) {
+				t.Fatalf("expected ErrStartFailed, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "FINAL-ERROR") {
+				t.Fatalf("expected FINAL-ERROR in drained log tail, got: %v", err)
+			}
+			return
+		}
+		// Under low CPU quota the 3000-line burst outlives the 150ms open grace window;
+		// wait for the process to exit and confirm all 3001 lines including FINAL-ERROR were drained.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			s, gerr := mgr.Get(res.Session.ID)
+			if gerr != nil {
+				t.Fatalf("get session: %v", gerr)
+			}
+			if s.State == StateStopped {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		logs, lerr := mgr.EvidenceLogs(res.Session.ID)
+		if lerr != nil {
+			t.Fatalf("evidence logs: %v", lerr)
+		}
+		lines := strings.Count(logs, "\n")
+		if lines != 3001 || !strings.Contains(logs, "FINAL-ERROR") {
+			t.Fatalf("expected 3001 lines ending with FINAL-ERROR, got %d lines (has FINAL-ERROR=%v)", lines, strings.Contains(logs, "FINAL-ERROR"))
+		}
+	})
+
+	t.Run("unremovable expired evidence does not block List or Open of other sessions", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "unremovable", "command": ["sh", "-c", "sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		s1, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-unrem-1"})
+		if err != nil {
+			t.Fatalf("open 1: %v", err)
+		}
+		if _, err := mgr.CloseWithOptions(s1.Session.ID, CloseOptions{
+			RequestID:   "req-unrem-close-1",
+			EvidenceTTL: 100 * time.Millisecond,
+		}); err != nil {
+			t.Fatalf("close 1: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+
+		evRoot := filepath.Join(stateDir, "evidence")
+		if err := os.Chmod(evRoot, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(evRoot, 0o755) }()
+
+		// List must still succeed despite s1's unremovable evidence directory.
+		if _, err := mgr.List(true); err != nil {
+			t.Fatalf("List should not fail due to unremovable evidence of another session: %v", err)
+		}
+		// Accessing s1's evidence directly reports the cleanup error and leaves EvidenceExpired=false.
+		if _, err := mgr.Evidence(s1.Session.ID); err == nil || errors.Is(err, ErrEvidenceExpired) {
+			t.Fatalf("expected cleanup error (not ErrEvidenceExpired) while dir is unremovable, got %v", err)
+		}
+		// Restore permissions: next Evidence call finishes cleanup and returns ErrEvidenceExpired.
+		if err := os.Chmod(evRoot, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.Evidence(s1.Session.ID); !errors.Is(err, ErrEvidenceExpired) {
+			t.Fatalf("expected ErrEvidenceExpired after permissions restored, got %v", err)
+		}
+	})
 }
 
 func mustJSONString(t *testing.T, s string) string {

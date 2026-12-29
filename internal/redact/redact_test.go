@@ -169,3 +169,22 @@ func TestLineWriterOversizedLineDoesNotSplitSecret(t *testing.T) {
 		t.Fatalf("expected normal line after oversized line, got:\n%s", out)
 	}
 }
+
+func TestLineWriterMultiLineSecret(t *testing.T) {
+	var dst bytes.Buffer
+	r := New("first-part-771\nsecond-part-772")
+	w := NewLineWriter(&dst, r)
+
+	if _, err := w.Write([]byte("line1: first-part-771\nline2: second-part-772\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	out := dst.String()
+	for _, part := range []string{"first-part-771", "second-part-772"} {
+		if strings.Contains(out, part) {
+			t.Fatalf("multi-line secret part %q leaked:\n%s", part, out)
+		}
+	}
+}
