@@ -7,12 +7,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nostreka/kottos/internal/sandbox"
 )
+
+func TestMain(m *testing.M) {
+	sandbox.RunInit()
+	os.Exit(m.Run())
+}
 
 func runCLI(args ...string) (int, string, string) {
 	var out, errBuf bytes.Buffer
@@ -151,12 +157,16 @@ func TestCLISIGHUPDuringOpenCleansUp(t *testing.T) {
 		t.Fatalf("build kottos: %v\n%s", err, out)
 	}
 
-	childPIDFile := filepath.Join(tmp, "child.pid")
-	profilePath := filepath.Join(tmp, "hang.profile.json")
+	projectDir := t.TempDir()
+	started := filepath.Join(projectDir, "started")
+	marker := "KOTTOS_TEST_MARKER=" + projectDir
+	profilePath := filepath.Join(projectDir, "hang.profile.json")
 	profileJSON := `{
   "version": 1,
   "name": "hang-app",
-  "command": ["sh", "-c", "echo $$ > ` + childPIDFile + `; exec sleep 30"],
+  "command": ["sh", "-c", "echo yes > started; exec sleep 30"],
+  "permissions": {"tools": ["sleep"]},
+  "env": {"KOTTOS_TEST_MARKER": "` + projectDir + `"},
   "healthcheck": {"path": "/healthz", "timeout_seconds": 30}
 }`
 	if err := os.WriteFile(profilePath, []byte(profileJSON), 0o644); err != nil {
@@ -172,22 +182,18 @@ func TestCLISIGHUPDuringOpenCleansUp(t *testing.T) {
 		t.Fatalf("start kottos open: %v", err)
 	}
 
-	// Wait until the child process has started and written its PID.
-	var childPID int
+	// Wait until the environment runs its command.
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(childPIDFile); err == nil {
-			if parsed, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && parsed > 0 {
-				childPID = parsed
-				break
-			}
+		if _, err := os.Stat(started); err == nil && len(processesWithEnv(t, marker)) > 0 {
+			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if childPID == 0 {
+	if len(processesWithEnv(t, marker)) == 0 {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		t.Fatalf("child process did not start before timeout; output:\n%s", out.String())
+		t.Fatalf("environment did not start before timeout; output:\n%s", out.String())
 	}
 
 	// Send SIGHUP to kottos while it is waiting for the healthcheck.
@@ -200,18 +206,13 @@ func TestCLISIGHUPDuringOpenCleansUp(t *testing.T) {
 		t.Fatalf("expected non-zero exit after SIGHUP; output:\n%s", out.String())
 	}
 
-	// Verify the child process was cleaned up (no orphan).
+	// Verify the environment was cleaned up (no orphan).
 	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		err := syscall.Kill(childPID, 0)
-		if err != nil {
-			break
-		}
+	for time.Now().Before(deadline) && len(processesWithEnv(t, marker)) > 0 {
 		time.Sleep(25 * time.Millisecond)
 	}
-	if err := syscall.Kill(childPID, 0); err == nil {
-		_ = syscall.Kill(-childPID, syscall.SIGKILL)
-		t.Fatalf("child process %d survived SIGHUP during open", childPID)
+	if pids := processesWithEnv(t, marker); len(pids) > 0 {
+		t.Fatalf("processes %v survived SIGHUP during open", pids)
 	}
 
 	// Verify no ghost session was left behind.
@@ -225,5 +226,62 @@ func TestCLISIGHUPDuringOpenCleansUp(t *testing.T) {
 	}
 	if statusResp.Sessions == nil || len(*statusResp.Sessions) != 0 {
 		t.Fatalf("expected 0 sessions after SIGHUP cleanup, got: %s", statusOut)
+	}
+}
+
+func processesWithEnv(t *testing.T, entry string) []string {
+	t.Helper()
+	paths, err := filepath.Glob("/proc/[0-9]*/environ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err == nil && bytes.Contains(append([]byte{0}, data...), []byte("\x00"+entry+"\x00")) {
+			found = append(found, path)
+		}
+	}
+	return found
+}
+
+func TestCLIPermissions(t *testing.T) {
+	stateDir, projectDir, private := t.TempDir(), t.TempDir(), t.TempDir()
+	profilePath := filepath.Join(projectDir, "kottos.profile.json")
+	profileJSON := `{"version": 1, "name": "asks", "command": ["sleep", "30"],
+  "permissions": {"files": [{"path": "` + private + `"}]}}`
+	if err := os.WriteFile(profilePath, []byte(profileJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	open := func(policy string) (int, jsonEnvelope) {
+		t.Helper()
+		if err := os.WriteFile(policyPath, []byte(policy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runCLI("open", profilePath, "--policy", policyPath, "--state-dir", stateDir, "--json")
+		var resp jsonEnvelope
+		if err := json.Unmarshal([]byte(stdout), &resp); err != nil {
+			t.Fatalf("decode: %v\n%s", err, stdout)
+		}
+		return code, resp
+	}
+
+	for policy, want := range map[string]string{
+		`{"version": 1}`:                    "permission_denied",
+		`{"version": 2}`:                    "invalid_policy",
+		`{"version": 1, "netwrok": "host"}`: "invalid_policy",
+	} {
+		if code, resp := open(policy); code == 0 || resp.Error == nil || resp.Error.Code != want {
+			t.Fatalf("policy %s: expected %s, got %+v", policy, want, resp.Error)
+		}
+	}
+
+	code, resp := open(`{"version": 1, "files": [{"path": "` + private + `"}]}`)
+	if code != 0 || resp.Session == nil {
+		t.Fatalf("granted open failed: %+v", resp.Error)
+	}
+	if code, _, stderr := runCLI("close", resp.Session.ID, "--state-dir", stateDir); code != 0 {
+		t.Fatal(stderr)
 	}
 }

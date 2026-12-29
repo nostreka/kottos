@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nostreka/kottos/internal/profile"
+	"github.com/nostreka/kottos/internal/sandbox"
 )
 
 // State represents the lifecycle state of a local Kottos session.
@@ -62,7 +62,9 @@ type Session struct {
 
 // OpenOptions configures Manager.Open.
 type OpenOptions struct {
-	Profile   *profile.Profile
+	Profile *profile.Profile
+	// Policy is what the operator allows. Nil allows only the defaults.
+	Policy    *sandbox.Policy
 	Overlay   string
 	RequestID string
 }
@@ -171,15 +173,28 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		return nil, err
 	}
 
+	// Refuse before anything is created or started.
+	plan, err := sandbox.NewPlan(sandbox.Request{
+		Profile:  opts.Profile,
+		Policy:   opts.Policy,
+		Overlay:  overlayAbs,
+		StateDir: m.StateDir,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	sessionID, err := NewID("ses", 6)
 	if err != nil {
 		return nil, err
 	}
 
-	port, err := allocateLoopbackPort()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return nil, fmt.Errorf("%w: allocate port: %v", ErrStartFailed, err)
 	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
 
 	logPath := m.logPath(sessionID)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -187,16 +202,13 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		return nil, fmt.Errorf("%w: create log file: %v", ErrStartFailed, err)
 	}
 
-	cmd := exec.Command(opts.Profile.Command[0], opts.Profile.Command[1:]...)
-	cmd.Dir = opts.Profile.ResolvedWorkdir
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = buildEnv(opts.Profile, port, overlayAbs, sessionID)
-
-	if err := cmd.Start(); err != nil {
+	cmd, err := plan.Start(buildEnv(opts.Profile, port, overlayAbs, sessionID), sessionEnv(sessionID), listener, logFile)
+	if err != nil {
 		_ = logFile.Close()
 		_ = os.Remove(logPath)
+		if errors.Is(err, sandbox.ErrUnavailable) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("%w: %v", ErrStartFailed, err)
 	}
 	_ = logFile.Close()
@@ -234,6 +246,9 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, fmt.Errorf("open canceled and cleaned up: %w", err)
 			}
+			if isSandboxFailure(tail) {
+				return nil, fmt.Errorf("%w: %s", sandbox.ErrUnavailable, tail)
+			}
 			if tail != "" {
 				return nil, fmt.Errorf("%w: %v (log: %s)", ErrStartFailed, err, tail)
 			}
@@ -245,6 +260,9 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		case err := <-waitDone:
 			tail := readLogTail(logPath, 512)
 			cleanup()
+			if isSandboxFailure(tail) {
+				return nil, fmt.Errorf("%w: %s", sandbox.ErrUnavailable, tail)
+			}
 			if tail != "" {
 				return nil, fmt.Errorf("%w: process exited immediately (%v) (log: %s)", ErrStartFailed, err, tail)
 			}
@@ -437,38 +455,32 @@ func (m *Manager) saveSession(sess Session) error {
 	return os.Rename(tmpPath, m.sessionPath(sess.ID))
 }
 
+// buildEnv returns the variables of the environment. Those of the caller stay
+// out, because they often hold credentials.
 func buildEnv(p *profile.Profile, port int, overlay string, sessionID string) []string {
-	env := append([]string{}, os.Environ()...)
+	env := make([]string, 0, len(p.Env)+4)
+	for k, v := range p.Env {
+		env = append(env, k+"="+v)
+	}
+	sort.Strings(env)
 	env = append(env,
 		fmt.Sprintf("%s=%d", p.EffectivePortEnv(), port),
-		"KOTTOS_SESSION_ID="+sessionID,
+		sessionEnv(sessionID),
 		"KOTTOS_PROFILE="+p.Name,
 	)
 	if overlay != "" {
 		env = append(env, "KOTTOS_OVERLAY="+overlay)
 	}
-	keys := make([]string, 0, len(p.Env))
-	for k := range p.Env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		env = append(env, k+"="+p.Env[k])
-	}
 	return env
 }
 
-func allocateLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer ln.Close()
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok {
-		return 0, errors.New("unexpected listener address type")
-	}
-	return addr.Port, nil
+func sessionEnv(sessionID string) string {
+	return "KOTTOS_SESSION_ID=" + sessionID
+}
+
+// isSandboxFailure recognizes a log that ends before the command could start.
+func isSandboxFailure(log string) bool {
+	return strings.HasPrefix(log, "bwrap: ") || strings.HasPrefix(log, "Failed to connect to bus")
 }
 
 func waitForHealth(ctx context.Context, url string, timeout time.Duration, waitDone <-chan error) error {
@@ -602,7 +614,7 @@ func hasSessionGroupMember(pgid int, sessionID string) bool {
 	if err != nil {
 		return false
 	}
-	needle := "KOTTOS_SESSION_ID=" + sessionID
+	needle := sessionEnv(sessionID)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue

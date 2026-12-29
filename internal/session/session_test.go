@@ -7,18 +7,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/nostreka/kottos/internal/profile"
+	"github.com/nostreka/kottos/internal/sandbox"
 )
+
+func TestMain(m *testing.M) {
+	sandbox.RunInit()
+	os.Exit(m.Run())
+}
 
 func buildExampleBinary(t *testing.T) string {
 	t.Helper()
 	binPath := filepath.Join(t.TempDir(), "hello-app")
-	cmd := exec.Command("go", "build", "-o", binPath, "../../examples/hello-app")
+	cmd := exec.Command("go", "build", "-o", binPath, ".")
+	cmd.Dir = "../../examples/hello-app"
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build hello-app: %v\n%s", err, out)
 	}
@@ -151,7 +159,7 @@ func TestOpenStatusCloseAndIsolation(t *testing.T) {
 }
 
 func TestOpenFailureCleansUp(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir, projectDir := t.TempDir(), t.TempDir()
 	mgr, err := NewManager(stateDir)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -161,8 +169,8 @@ func TestOpenFailureCleansUp(t *testing.T) {
 		Version:         profile.SupportedVersion,
 		Name:            "failing-app",
 		Command:         []string{"sh", "-c", "echo boom >&2; exit 42"},
-		SourcePath:      filepath.Join(stateDir, "failing.profile.json"),
-		ResolvedWorkdir: stateDir,
+		SourcePath:      filepath.Join(projectDir, "failing.profile.json"),
+		ResolvedWorkdir: projectDir,
 		Healthcheck: &profile.Healthcheck{
 			Path:           "/healthz",
 			TimeoutSeconds: 5,
@@ -187,7 +195,7 @@ func TestOpenFailureCleansUp(t *testing.T) {
 }
 
 func TestOpenCancellationCleansUp(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir, projectDir := t.TempDir(), t.TempDir()
 	mgr, err := NewManager(stateDir)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -197,8 +205,8 @@ func TestOpenCancellationCleansUp(t *testing.T) {
 		Version:         profile.SupportedVersion,
 		Name:            "slow-app",
 		Command:         []string{"sleep", "30"},
-		SourcePath:      filepath.Join(stateDir, "slow.profile.json"),
-		ResolvedWorkdir: stateDir,
+		SourcePath:      filepath.Join(projectDir, "slow.profile.json"),
+		ResolvedWorkdir: projectDir,
 		Healthcheck: &profile.Healthcheck{
 			Path:           "/healthz",
 			TimeoutSeconds: 30,
@@ -343,16 +351,16 @@ func TestCloseAndReconcileDoNotSignalUnrelatedProcessGroup(t *testing.T) {
 
 func TestCloseTerminatesSurvivingChildAfterLeaderExits(t *testing.T) {
 	dir := t.TempDir()
-	mgr, err := NewManager(dir)
+	mgr, err := NewManager(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	childPIDFile := filepath.Join(dir, "child.pid")
 	p := &profile.Profile{
 		Version:         profile.SupportedVersion,
 		Name:            "leader-exits",
-		Command:         []string{"sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $! > " + childPIDFile + "; sleep 0.3"},
+		Command:         []string{"sh", "-c", "sleep 30 >/dev/null 2>&1 & sleep 0.3"},
+		Permissions:     profile.Permissions{Tools: []string{"sleep"}},
 		SourcePath:      filepath.Join(dir, "leader-exits.profile.json"),
 		ResolvedWorkdir: dir,
 	}
@@ -366,23 +374,7 @@ func TestCloseTerminatesSurvivingChildAfterLeaderExits(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = mgr.Close(res.Session.ID, "req-cleanup") })
 
-	// Wait for the child PID file and for the leader shell to exit.
-	var childPID int
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if data, err := os.ReadFile(childPIDFile); err == nil {
-			if parsed, err := ParsePort(string(data)); err == nil && parsed > 0 {
-				childPID = parsed
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if childPID == 0 {
-		t.Fatalf("child PID file was not written")
-	}
-
-	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, _, ok := readProcStat(res.Session.PID); !ok {
 			break
@@ -403,13 +395,27 @@ func TestCloseTerminatesSurvivingChildAfterLeaderExits(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Child must be terminated.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, _, ok := readProcStat(childPID); !ok {
+	assertNoSessionProcess(t, res.Session.ID)
+}
+
+// assertNoSessionProcess fails when any process of the session is still alive.
+func assertNoSessionProcess(t *testing.T, sessionID string) {
+	t.Helper()
+	var alive []string
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+		alive = nil
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if pid, err := strconv.Atoi(entry.Name()); err == nil && procHasEnv(pid, sessionEnv(sessionID)) {
+				alive = append(alive, entry.Name())
+			}
+		}
+		if len(alive) == 0 {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
 	}
-	t.Fatalf("surviving child process %d was not terminated by Close", childPID)
+	t.Fatalf("processes of session %s are still alive: %v", sessionID, alive)
 }

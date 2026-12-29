@@ -17,7 +17,7 @@ Nostreka Kottos uses a versioned JSON profile (`kottos.profile.json`) to describ
   },
   "healthcheck": {
     "path": "/healthz",
-    "timeout_seconds": 30
+    "timeout_seconds": 120
   }
 }
 ```
@@ -27,21 +27,87 @@ Nostreka Kottos uses a versioned JSON profile (`kottos.profile.json`) to describ
 - `version` (integer, required): Contract version. Must be `1`. Any other value is rejected with `unsupported_profile_version`.
 - `name` (string, required): Profile identifier matching `^[a-z0-9][a-z0-9._-]{0,63}$`.
 - `description` (string, optional): Human-readable summary.
-- `command` (string array, required): Executable and arguments to run.
-- `workdir` (string, optional): Working directory relative to the profile file (defaults to the profile's directory).
+- `command` (string array, required): Executable and arguments to run. Keep it in the foreground: the endpoint closes when it exits.
+- `workdir` (string, optional): Working directory relative to the profile file (defaults to the profile's directory). It must lie in the project directory or in a granted path.
 - `port_env` (string, optional): Environment variable name receiving the allocated loopback port (default: `PORT`).
 - `env` (object of string to string, optional): Additional environment variables for the process.
 - `healthcheck` (object, optional): HTTP readiness probe against `http://127.0.0.1:<port><path>`.
   - `path` (string, required): Path starting with `/`.
   - `timeout_seconds` (integer, optional): Readiness timeout in seconds (default: `15`).
+- `permissions` (object, optional): Access beyond the defaults, see [Permissions](#permissions).
 
 Unknown fields are rejected.
 
+## Permissions
+
+`kottos open` runs the environment in a sandbox. By default it reaches:
+
+- the project directory (the one that holds the profile), with write access,
+- a private network with only a loopback interface. Kottos forwards the endpoint to it, and nothing leads out,
+- the executable in `command` and the libraries in `/usr`,
+- an empty temporary home directory.
+
+The caller's environment variables, home directory, other processes and container engine sockets stay out of reach.
+
+A profile can request more:
+
+```json
+"permissions": {
+  "files": [{ "path": "../fixtures", "access": "read" }],
+  "network": "loopback",
+  "tools": ["sh", "git"],
+  "resources": { "memory_mb": 2048, "cpus": 2, "processes": 256 }
+}
+```
+
+- `files`: Paths relative to the profile file or absolute. `access` is `read` (default) or `write`. Symlinks are resolved first.
+- `network`: `loopback` (default) or `host`, which shares the network of the host.
+- `tools`: Names of further executables, found through the caller's `PATH`. Those in `/usr` need no grant. Others are absent from the command directories. A script needs its interpreter listed too, for example `env` and `node`.
+- `resources`: Limits for the whole environment, enforced through a systemd user session.
+
+### Policy
+
+A profile only asks. The person running Kottos grants access in a policy file outside the project, by default `~/.config/kottos/policy.json`, or the one named with `--policy`:
+
+```json
+{
+  "version": 1,
+  "files": [{ "path": "/srv/fixtures", "access": "read" }],
+  "network": "loopback",
+  "tool_dirs": ["/opt/toolchains"],
+  "resources": { "memory_mb": 4096, "cpus": 4, "processes": 512 }
+}
+```
+
+- `files`: Absolute paths that profiles may request, including everything below them. A listed path is exposed only to a profile that requests it.
+- `network`: The widest mode a profile may request.
+- `tool_dirs`: Directories outside `/usr` that hold allowed tools. The whole directory becomes readable to a profile that uses a tool from it.
+- `resources`: Upper bounds. They also apply to profiles that set no limit.
+
+Without a policy file only the defaults and the profile's own resource limits apply.
+
+A path given with `--overlay` is the caller's own grant and is mounted read-only.
+
+### Refusals
+
+Kottos checks a request before it starts or records anything, and answers `permission_denied`. Some requests are refused whatever the policy says:
+
+- sockets, container engine sockets and directories that contain them,
+- `/run`, `/proc`, `/sys`, `/dev` and `/`,
+- a project or overlay that contains the home directory or the shared temporary directory,
+- a project that could write to the policy file or to the state directory.
+
+### Requirements and limits
+
+The sandbox needs Linux, [bubblewrap](https://github.com/containers/bubblewrap) and unprivileged user namespaces. Kottos never falls back to running without it, and answers `sandbox_unavailable` instead. The same applies when requested resource limits cannot be enforced.
+
+`tools` describes what an environment depends on. It does not stop a project from bringing its own executable, which runs within the same boundaries. Files that an environment writes to the project, such as Git hooks or scripts, are not restricted when you run them yourself later.
+
 ## Runtime Environment Variables
 
-Kottos passes the following environment variables to the started process:
+Kottos passes only `env` from the profile, a basic `PATH`, `HOME`, `TMPDIR` and `LANG`, and:
 
-- `<port_env>` (default `PORT`): Ephemeral TCP port bound on `127.0.0.1`.
+- `<port_env>` (default `PORT`): Ephemeral TCP port to serve on `127.0.0.1`.
 - `KOTTOS_SESSION_ID`: Generated session identifier (`ses_...`).
 - `KOTTOS_PROFILE`: Profile `name`.
 - `KOTTOS_OVERLAY`: Resolved path passed to `--overlay`, when set.
@@ -91,3 +157,5 @@ Error envelope (with non-zero exit status):
   }
 }
 ```
+
+Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `session_not_found`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
