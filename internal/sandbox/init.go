@@ -1,0 +1,122 @@
+package sandbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strconv"
+	"syscall"
+)
+
+const initArg = "__sandbox-init"
+
+// Descriptors that Start passes to the first process of the environment.
+const (
+	configFD   = 4
+	listenerFD = 5
+)
+
+type initConfig struct {
+	Command []string `json:"command"`
+	// ForwardPort is the loopback port served through the inherited listener.
+	ForwardPort int `json:"forward_port,omitempty"`
+}
+
+// RunInit takes over when this process was started by Plan.Start inside an
+// environment, and never returns then. Call it first in main.
+func RunInit() {
+	if len(os.Args) != 2 || os.Args[1] != initArg {
+		return
+	}
+	code, err := runInit()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "kottos: %v\n", err)
+	}
+	os.Exit(code)
+}
+
+func runInit() (int, error) {
+	// The listener belongs to the host network. Keep the command from taking it
+	// out of this process.
+	if err := denyInspection(); err != nil {
+		return 126, fmt.Errorf("protect the network boundary: %w", err)
+	}
+	// Signals reach the whole process group. Outlive the command to report its
+	// exit code. Notify, unlike Ignore, is not inherited by the command.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+
+	configFile := os.NewFile(configFD, "config")
+	var config initConfig
+	err := json.NewDecoder(configFile).Decode(&config)
+	_ = configFile.Close()
+	if err != nil {
+		return 126, fmt.Errorf("read configuration: %w", err)
+	}
+
+	if config.ForwardPort > 0 {
+		file := os.NewFile(listenerFD, "listener")
+		listener, err := net.FileListener(file)
+		_ = file.Close()
+		if err != nil {
+			return 126, fmt.Errorf("open listener: %w", err)
+		}
+		go forward(listener, net.JoinHostPort("127.0.0.1", strconv.Itoa(config.ForwardPort)))
+	}
+
+	cmd := exec.Command(config.Command[0], config.Command[1:]...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	err = cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal()), nil
+		}
+		return exit.ExitCode(), nil
+	}
+	if err != nil {
+		return 127, err
+	}
+	return 0, nil
+}
+
+func forward(listener net.Listener, target string) {
+	for {
+		client, err := listener.Accept()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "kottos: endpoint closed: %v\n", err)
+			return
+		}
+		go func() {
+			defer client.Close()
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				return
+			}
+			defer server.Close()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				pipe(server, client)
+			}()
+			pipe(client, server)
+			<-done
+		}()
+	}
+}
+
+// pipe copies one direction and passes on its end, keeping the other one open.
+func pipe(dst, src net.Conn) {
+	_, err := io.Copy(dst, src)
+	if err != nil {
+		_ = dst.Close()
+		_ = src.Close()
+		return
+	}
+	_ = dst.(*net.TCPConn).CloseWrite()
+}

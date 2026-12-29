@@ -14,6 +14,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/nostreka/kottos/internal/profile"
+	"github.com/nostreka/kottos/internal/sandbox"
 	"github.com/nostreka/kottos/internal/session"
 )
 
@@ -48,6 +49,7 @@ type parsedFlags struct {
 	RequestID string
 	StateDir  string
 	Overlay   string
+	Policy    string
 	All       bool
 	Help      bool
 	Args      []string
@@ -111,11 +113,16 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 
 func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
 	if len(flags.Args) != 1 {
-		return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", errors.New("usage: kottos open <profile> [--overlay <path>] [--request-id <id>] [--state-dir <dir>] [--json]"))
+		return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", errors.New("usage: kottos open <profile> [--overlay <path>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--json]"))
 	}
 
 	searchDirs := defaultProfileSearchDirs()
 	p, err := profile.Resolve(flags.Args[0], searchDirs)
+	if err != nil {
+		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
+	}
+
+	policy, err := sandbox.LoadPolicy(flags.Policy)
 	if err != nil {
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
 	}
@@ -127,6 +134,7 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 
 	res, err := mgr.Open(ctx, session.OpenOptions{
 		Profile:   p,
+		Policy:    policy,
 		Overlay:   flags.Overlay,
 		RequestID: reqID,
 	})
@@ -320,6 +328,13 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Overlay = v
 				i = next
+			case "--policy":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Policy = v
+				i = next
 			default:
 				return cmd, flags, fmt.Errorf("unknown flag %q", name)
 			}
@@ -375,6 +390,12 @@ func errorCode(err error) string {
 		return "request_id_conflict"
 	case errors.Is(err, session.ErrInvalidOverlay):
 		return "invalid_overlay"
+	case errors.Is(err, sandbox.ErrDenied):
+		return "permission_denied"
+	case errors.Is(err, sandbox.ErrInvalidPolicy):
+		return "invalid_policy"
+	case errors.Is(err, sandbox.ErrUnavailable):
+		return "sandbox_unavailable"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -439,7 +460,7 @@ func printHelp(w io.Writer) {
 	fmt.Fprint(w, `Nostreka Kottos — A hundred hands for your agents.
 
 Usage:
-  kottos open <profile> [--overlay <path>] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos open <profile> [--overlay <path>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--json]
   kottos status [<session-id>] [--all] [--request-id <id>] [--state-dir <dir>] [--json]
   kottos close <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
   kottos version [--json]
@@ -447,5 +468,10 @@ Usage:
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,
   or a profile name/reference (e.g. hello-app or hello-app@local) resolved from ./examples or ./profiles.
+
+Permissions:
+  An environment reaches only its project directory and a private loopback
+  network. A profile can request more, and the policy file can grant it
+  (default: ~/.config/kottos/policy.json).
 `)
 }

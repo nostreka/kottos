@@ -26,6 +26,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Prepare the sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          # Ubuntu restricts unprivileged user namespaces by default.
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          mkdir -p ~/.config/kottos
+          printf '{"version": 1, "tool_dirs": ["%s"]}\n' "$(go env GOROOT)" > ~/.config/kottos/policy.json
       - name: Test, vet and build
         if: hashFiles('go.mod') != ''
         run: |
@@ -47,6 +57,13 @@ jobs:
           curl -fsS "$endpoint/healthz"
           "$state_dir/kottos" status "$session_id" --state-dir "$state_dir" --request-id ci-status-1
           "$state_dir/kottos" close "$session_id" --state-dir "$state_dir" --request-id ci-close-1 --json
+
+          asking_profile="$(mktemp -d)/kottos.profile.json"
+          printf '{"version":1,"name":"asks","command":["sleep","30"],"permissions":{"files":[{"path":"/var/run/docker.sock"}]}}\n' > "$asking_profile"
+          if "$state_dir/kottos" open "$asking_profile" --state-dir "$state_dir" --json; then
+            echo "expected the Docker socket to be refused" >&2
+            exit 1
+          fi
 
           bad_profile="$state_dir/bad.profile.json"
           printf '{"version":2,"name":"bad","command":["echo","hi"]}\n' > "$bad_profile"

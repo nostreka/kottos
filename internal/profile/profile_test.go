@@ -127,3 +127,19 @@ func TestResolveByPathDirAndName(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got: %v", err)
 	}
 }
+
+func TestParseRejectsInvalidPermissions(t *testing.T) {
+	for _, permissions := range []string{
+		`{"files": [{"path": ""}]}`,
+		`{"files": [{"path": "data", "access": "all"}]}`,
+		`{"network": "internet"}`,
+		`{"tools": ["../bin/sh"]}`,
+		`{"resources": {"memory_mb": -1}}`,
+		`{"docker": true}`,
+	} {
+		_, err := Parse([]byte(`{"version": 1, "name": "app", "command": ["sh"], "permissions": ` + permissions + `}`))
+		if !errors.Is(err, ErrInvalidProfile) {
+			t.Errorf("permissions %s: expected ErrInvalidProfile, got %v", permissions, err)
+		}
+	}
+}

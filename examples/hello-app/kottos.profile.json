@@ -10,6 +10,6 @@
   },
   "healthcheck": {
     "path": "/healthz",
-    "timeout_seconds": 30
+    "timeout_seconds": 120
   }
 }

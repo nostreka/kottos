@@ -8,7 +8,9 @@ released application without changing the developer's own installation.
 
 ## Build
 
-Requires Go 1.26 or newer and no external dependencies or private infrastructure.
+Requires Go 1.26 or newer and no private infrastructure. Running environments
+requires Linux with [bubblewrap](https://github.com/containers/bubblewrap), for
+example from `apt install bubblewrap`.
 
 ```sh
 go build -o kottos ./cmd/kottos
@@ -36,7 +38,18 @@ All commands (`open`, `status`, `close`, `version`) support:
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; repeated `open` with the same active `request-id` reuses the running session)
 - `--json`: machine-readable JSON output for both success and error responses
 - `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`)
-- `--overlay <path>`: attach a local directory path to `open` (passed as `KOTTOS_OVERLAY`)
+- `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`)
+- `--policy <file>`: what profiles may request on `open` (default: `~/.config/kottos/policy.json`)
+
+## Permissions
+
+An environment can write to its project directory and serve its endpoint. It
+cannot see your home directory, credentials, container engine or network. A
+profile can request more, and only your policy file can grant it. See
+[Permissions](docs/profile-contract.md#permissions).
+
+If Go is installed outside `/usr`, allow its directory first, for example with
+`{"version": 1, "tool_dirs": ["/opt/go"]}`.
 
 See [docs/profile-contract.md](docs/profile-contract.md) for the versioned profile contract (`version: 1`) and CLI JSON schema, and [examples/hello-app/README.md](examples/hello-app/README.md) for the example application.
 
