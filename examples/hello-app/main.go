@@ -24,6 +24,9 @@ func main() {
 	}
 	overlay := os.Getenv("KOTTOS_OVERLAY")
 	sessionID := os.Getenv("KOTTOS_SESSION_ID")
+	volume := os.Getenv("KOTTOS_VOLUME")
+	slot := os.Getenv("KOTTOS_SLOT")
+	owner := os.Getenv("KOTTOS_OWNER")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -42,6 +45,15 @@ func main() {
 		}
 		if sessionID != "" {
 			resp["session_id"] = sessionID
+		}
+		if volume != "" {
+			resp["volume"] = volume
+		}
+		if slot != "" {
+			resp["slot"] = slot
+		}
+		if owner != "" {
+			resp["owner"] = owner
 		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})

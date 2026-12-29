@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 )
 
 const initArg = "__sandbox-init"
@@ -25,6 +26,8 @@ type initConfig struct {
 	Command []string `json:"command"`
 	// ForwardPort is the loopback port served through the inherited listener.
 	ForwardPort int `json:"forward_port,omitempty"`
+	// DeadlineUnixNano terminates the environment at this UTC Unix nanosecond timestamp when positive.
+	DeadlineUnixNano int64 `json:"deadline_unix_nano,omitempty"`
 }
 
 // RunInit takes over when this process was started by Plan.Start inside an
@@ -71,7 +74,39 @@ func runInit() (int, error) {
 	cmd := exec.Command(config.Command[0], config.Command[1:]...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	err = cmd.Run()
+	if err = cmd.Start(); err != nil {
+		return 127, err
+	}
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var ttlC <-chan time.Time
+	if config.DeadlineUnixNano > 0 {
+		remaining := time.Until(time.Unix(0, config.DeadlineUnixNano))
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		timer := time.NewTimer(remaining)
+		defer timer.Stop()
+		ttlC = timer.C
+	}
+
+	select {
+	case err = <-waitDone:
+	case <-ttlC:
+		// Signal every process in this PID namespace (except PID 1) to shut down cleanly.
+		_ = syscall.Kill(-1, syscall.SIGTERM)
+		select {
+		case <-waitDone:
+		case <-time.After(2 * time.Second):
+		}
+		// Exiting PID 1 causes the kernel to SIGKILL any remaining processes in the namespace.
+		return 124, nil
+	}
+
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
 		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {

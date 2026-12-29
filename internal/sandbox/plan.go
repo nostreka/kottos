@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nostreka/kottos/internal/profile"
 )
@@ -29,6 +30,7 @@ type Plan struct {
 	tools       []tool
 	hostNetwork bool
 	resources   profile.Resources
+	deadline    time.Time
 }
 
 type mount struct {
@@ -138,6 +140,38 @@ func NewPlan(req Request) (*Plan, error) {
 	// Mount parents first so that a nested mount keeps its own access mode.
 	slices.SortFunc(plan.mounts, func(a, b mount) int { return strings.Compare(a.path, b.path) })
 	return plan, nil
+}
+
+// Resources returns the effective resource limits enforced for this plan.
+func (plan *Plan) Resources() profile.Resources {
+	return plan.resources
+}
+
+// Network returns the effective network mode ("loopback" or "host").
+func (plan *Plan) Network() string {
+	if plan.hostNetwork {
+		return profile.NetworkHost
+	}
+	return profile.NetworkLoopback
+}
+
+// SetDeadline configures a hard expiration timestamp enforced inside the sandbox init process.
+func (plan *Plan) SetDeadline(deadline time.Time) {
+	plan.deadline = deadline.UTC()
+}
+
+// AddVolume mounts a dedicated per-session writable volume directory into the sandbox.
+func (plan *Plan) AddVolume(volumeDir string) error {
+	real, err := realPath(volumeDir)
+	if err != nil {
+		return fmt.Errorf("%w: volume directory: %v", ErrDenied, err)
+	}
+	if err := checkNeverGranted(real); err != nil {
+		return fmt.Errorf("%w: volume directory: %v", ErrDenied, err)
+	}
+	plan.addMount(real, true)
+	slices.SortFunc(plan.mounts, func(a, b mount) int { return strings.Compare(a.path, b.path) })
+	return nil
 }
 
 func (plan *Plan) addFile(f profile.FileAccess, projectDir string, policy *Policy) error {

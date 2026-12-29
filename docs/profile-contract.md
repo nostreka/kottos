@@ -34,6 +34,7 @@ Nostreka Kottos uses a versioned JSON profile (`kottos.profile.json`) to describ
 - `healthcheck` (object, optional): HTTP readiness probe against `http://127.0.0.1:<port><path>`.
   - `path` (string, required): Path starting with `/`.
   - `timeout_seconds` (integer, optional): Readiness timeout in seconds (default: `15`).
+- `ttl_seconds` (integer, optional): Requested session lifetime in seconds (default: `1800`; capped by policy `max_ttl_seconds`).
 - `permissions` (object, optional): Access beyond the defaults, see [Permissions](#permissions).
 
 Unknown fields are rejected.
@@ -75,7 +76,10 @@ A profile only asks. The person running Kottos grants access in a policy file ou
   "files": [{ "path": "/srv/fixtures", "access": "read" }],
   "network": "loopback",
   "tool_dirs": ["/opt/toolchains"],
-  "resources": { "memory_mb": 4096, "cpus": 4, "processes": 512 }
+  "resources": { "memory_mb": 4096, "cpus": 4, "processes": 512 },
+  "max_slots": 2,
+  "default_ttl_seconds": 1800,
+  "max_ttl_seconds": 3600
 }
 ```
 
@@ -83,6 +87,9 @@ A profile only asks. The person running Kottos grants access in a policy file ou
 - `network`: The widest mode a profile may request.
 - `tool_dirs`: Directories outside `/usr` that hold allowed tools. The whole directory becomes readable to a profile that uses a tool from it.
 - `resources`: Upper bounds. They also apply to profiles that set no limit.
+- `max_slots`: Maximum number of concurrent active environments (default: `4`). Requests beyond capacity fail atomically with `busy`.
+- `default_ttl_seconds`: Default session lifetime in seconds when neither `--ttl` nor the profile sets one (default: `1800`).
+- `max_ttl_seconds`: Upper bound on session lifetime. Requests above it fail with `permission_denied`.
 
 Without a policy file only the defaults and the profile's own resource limits apply.
 
@@ -110,6 +117,9 @@ Kottos passes only `env` from the profile, a basic `PATH`, `HOME`, `TMPDIR` and 
 - `<port_env>` (default `PORT`): Ephemeral TCP port to serve on `127.0.0.1`.
 - `KOTTOS_SESSION_ID`: Generated session identifier (`ses_...`).
 - `KOTTOS_PROFILE`: Profile `name`.
+- `KOTTOS_VOLUME`: Dedicated per-session writable volume directory, mounted only into this environment and removed on close or expiry.
+- `KOTTOS_SLOT`: Allocated slot number (`1..max_slots`).
+- `KOTTOS_OWNER`: Recorded session owner.
 - `KOTTOS_OVERLAY`: Resolved path passed to `--overlay`, when set.
 
 ## CLI Output Contract
@@ -158,4 +168,4 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `session_not_found`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_not_found`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
