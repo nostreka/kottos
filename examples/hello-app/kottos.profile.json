@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "hello-app",
+  "description": "Standalone local HTTP example for Nostreka Kottos",
+  "command": ["go", "run", "."],
+  "workdir": ".",
+  "port_env": "PORT",
+  "env": {
+    "APP_GREETING": "Hello from Nostreka Kottos"
+  },
+  "healthcheck": {
+    "path": "/healthz",
+    "timeout_seconds": 30
+  }
+}

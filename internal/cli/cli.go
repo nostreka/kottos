@@ -1,0 +1,447 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+
+	"github.com/nostreka/kottos/internal/profile"
+	"github.com/nostreka/kottos/internal/session"
+)
+
+// Version is overridden at build time via ldflags when building releases.
+var Version = "dev"
+
+// IO groups standard streams for testability.
+type IO struct {
+	Out io.Writer
+	Err io.Writer
+}
+
+type jsonError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type jsonEnvelope struct {
+	OK            bool              `json:"ok"`
+	RequestID     string            `json:"request_id,omitempty"`
+	Command       string            `json:"command,omitempty"`
+	Version       string            `json:"version,omitempty"`
+	Reused        bool              `json:"reused,omitempty"`
+	AlreadyClosed bool              `json:"already_closed,omitempty"`
+	Session       *session.Session  `json:"session,omitempty"`
+	Sessions      []session.Session `json:"sessions,omitempty"`
+	Error         *jsonError        `json:"error,omitempty"`
+}
+
+type parsedFlags struct {
+	JSON      bool
+	RequestID string
+	StateDir  string
+	Overlay   string
+	All       bool
+	Help      bool
+	Args      []string
+}
+
+// Run executes the kottos CLI with OS signal handling and returns the process exit code.
+func Run(args []string, streams IO) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return RunContext(ctx, args, streams)
+}
+
+// RunContext executes the kottos CLI under ctx and returns the process exit code.
+func RunContext(ctx context.Context, args []string, streams IO) int {
+	if streams.Out == nil {
+		streams.Out = os.Stdout
+	}
+	if streams.Err == nil {
+		streams.Err = os.Stderr
+	}
+
+	cmd, flags, err := parseArgs(args)
+	if err != nil {
+		reqID := ensureRequestID(flags.RequestID)
+		return writeError(streams, flags.JSON, cmd, reqID, "invalid_arguments", err)
+	}
+
+	if cmd == "" || cmd == "help" || flags.Help {
+		printHelp(streams.Out)
+		return 0
+	}
+
+	reqID := ensureRequestID(flags.RequestID)
+
+	switch cmd {
+	case "version":
+		if flags.JSON {
+			return writeJSON(streams.Out, jsonEnvelope{
+				OK:        true,
+				RequestID: reqID,
+				Command:   "version",
+				Version:   Version,
+			})
+		}
+		fmt.Fprintf(streams.Out, "kottos %s (profile contract v%d)\n", Version, profile.SupportedVersion)
+		return 0
+
+	case "open":
+		return runOpen(ctx, flags, reqID, streams)
+
+	case "status":
+		return runStatus(flags, reqID, streams)
+
+	case "close":
+		return runClose(flags, reqID, streams)
+
+	default:
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, version, or help)", cmd))
+	}
+}
+
+func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
+	if len(flags.Args) != 1 {
+		return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", errors.New("usage: kottos open <profile> [--overlay <path>] [--request-id <id>] [--state-dir <dir>] [--json]"))
+	}
+
+	searchDirs := defaultProfileSearchDirs()
+	p, err := profile.Resolve(flags.Args[0], searchDirs)
+	if err != nil {
+		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
+	}
+
+	mgr, err := openManager(flags.StateDir)
+	if err != nil {
+		return writeError(streams, flags.JSON, "open", reqID, "state_error", err)
+	}
+
+	res, err := mgr.Open(ctx, session.OpenOptions{
+		Profile:   p,
+		Overlay:   flags.Overlay,
+		RequestID: reqID,
+	})
+	if err != nil {
+		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
+	}
+
+	if flags.JSON {
+		return writeJSON(streams.Out, jsonEnvelope{
+			OK:        true,
+			RequestID: reqID,
+			Command:   "open",
+			Reused:    res.Reused,
+			Session:   &res.Session,
+		})
+	}
+
+	statusNote := "opened"
+	if res.Reused {
+		statusNote = "reused"
+	}
+	fmt.Fprintf(streams.Out, "session:    %s (%s)\n", res.Session.ID, statusNote)
+	fmt.Fprintf(streams.Out, "state:      %s\n", res.Session.State)
+	fmt.Fprintf(streams.Out, "profile:    %s (v%d)\n", formatProfileRef(res.Session), res.Session.ProfileVersion)
+	if res.Session.Endpoint != "" {
+		fmt.Fprintf(streams.Out, "endpoint:   %s\n", res.Session.Endpoint)
+	}
+	if res.Session.Overlay != "" {
+		fmt.Fprintf(streams.Out, "overlay:    %s\n", res.Session.Overlay)
+	}
+	fmt.Fprintf(streams.Out, "pid:        %d\n", res.Session.PID)
+	fmt.Fprintf(streams.Out, "log:        %s\n", res.Session.LogPath)
+	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
+	return 0
+}
+
+func runStatus(flags parsedFlags, reqID string, streams IO) int {
+	if len(flags.Args) > 1 {
+		return writeError(streams, flags.JSON, "status", reqID, "invalid_arguments", errors.New("usage: kottos status [<session-id>] [--all] [--request-id <id>] [--state-dir <dir>] [--json]"))
+	}
+
+	mgr, err := openManager(flags.StateDir)
+	if err != nil {
+		return writeError(streams, flags.JSON, "status", reqID, "state_error", err)
+	}
+
+	if len(flags.Args) == 1 {
+		sess, err := mgr.Get(flags.Args[0])
+		if err != nil {
+			return writeError(streams, flags.JSON, "status", reqID, errorCode(err), err)
+		}
+		if flags.JSON {
+			return writeJSON(streams.Out, jsonEnvelope{
+				OK:        true,
+				RequestID: reqID,
+				Command:   "status",
+				Session:   sess,
+				Sessions:  []session.Session{*sess},
+			})
+		}
+		printSessionDetail(streams.Out, *sess, reqID)
+		return 0
+	}
+
+	sessions, err := mgr.List(flags.All)
+	if err != nil {
+		return writeError(streams, flags.JSON, "status", reqID, "state_error", err)
+	}
+
+	if flags.JSON {
+		return writeJSON(streams.Out, jsonEnvelope{
+			OK:        true,
+			RequestID: reqID,
+			Command:   "status",
+			Sessions:  sessions,
+		})
+	}
+
+	if len(sessions) == 0 {
+		fmt.Fprintf(streams.Out, "No active sessions. (request_id: %s)\n", reqID)
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(streams.Out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "SESSION\tSTATE\tPROFILE\tENDPOINT\tPID\tREQUEST_ID")
+	for _, s := range sessions {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
+			s.ID, s.State, formatProfileRef(s), s.Endpoint, s.PID, s.RequestID)
+	}
+	_ = tw.Flush()
+	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
+	return 0
+}
+
+func runClose(flags parsedFlags, reqID string, streams IO) int {
+	if len(flags.Args) != 1 {
+		return writeError(streams, flags.JSON, "close", reqID, "invalid_arguments", errors.New("usage: kottos close <session-id> [--request-id <id>] [--state-dir <dir>] [--json]"))
+	}
+
+	mgr, err := openManager(flags.StateDir)
+	if err != nil {
+		return writeError(streams, flags.JSON, "close", reqID, "state_error", err)
+	}
+
+	res, err := mgr.Close(flags.Args[0], reqID)
+	if err != nil {
+		return writeError(streams, flags.JSON, "close", reqID, errorCode(err), err)
+	}
+
+	if flags.JSON {
+		return writeJSON(streams.Out, jsonEnvelope{
+			OK:            true,
+			RequestID:     reqID,
+			Command:       "close",
+			AlreadyClosed: res.AlreadyClosed,
+			Session:       &res.Session,
+		})
+	}
+
+	note := "closed"
+	if res.AlreadyClosed {
+		note = "already closed"
+	}
+	fmt.Fprintf(streams.Out, "session:    %s (%s)\n", res.Session.ID, note)
+	fmt.Fprintf(streams.Out, "state:      %s\n", res.Session.State)
+	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
+	return 0
+}
+
+func openManager(stateDir string) (*session.Manager, error) {
+	if strings.TrimSpace(stateDir) == "" {
+		var err error
+		stateDir, err = session.DefaultStateDir()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return session.NewManager(stateDir)
+}
+
+func defaultProfileSearchDirs() []string {
+	dirs := []string{}
+	if wd, err := os.Getwd(); err == nil {
+		dirs = append(dirs, filepath.Join(wd, "examples"), filepath.Join(wd, "profiles"))
+	}
+	return dirs
+}
+
+func parseArgs(args []string) (string, parsedFlags, error) {
+	var flags parsedFlags
+	var cmd string
+	var positional []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			name, value, hasEq := strings.Cut(arg, "=")
+			switch name {
+			case "--json":
+				flags.JSON = true
+			case "--all", "-a":
+				flags.All = true
+			case "--help", "-h":
+				flags.Help = true
+			case "--request-id":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.RequestID = v
+				i = next
+			case "--state-dir":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.StateDir = v
+				i = next
+			case "--overlay":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Overlay = v
+				i = next
+			default:
+				return cmd, flags, fmt.Errorf("unknown flag %q", name)
+			}
+			continue
+		}
+
+		if cmd == "" {
+			cmd = arg
+		} else {
+			positional = append(positional, arg)
+		}
+	}
+
+	flags.Args = positional
+	return cmd, flags, nil
+}
+
+func takeFlagValue(name, value string, hasEq bool, args []string, idx int) (string, int, error) {
+	if hasEq {
+		if strings.TrimSpace(value) == "" {
+			return "", idx, fmt.Errorf("flag %s requires a value", name)
+		}
+		return value, idx, nil
+	}
+	if idx+1 >= len(args) {
+		return "", idx, fmt.Errorf("flag %s requires a value", name)
+	}
+	return args[idx+1], idx + 1, nil
+}
+
+func ensureRequestID(provided string) string {
+	if strings.TrimSpace(provided) != "" {
+		return strings.TrimSpace(provided)
+	}
+	id, err := session.NewID("req", 8)
+	if err != nil {
+		return "req_fallback"
+	}
+	return id
+}
+
+func errorCode(err error) string {
+	switch {
+	case errors.Is(err, profile.ErrUnsupportedVersion):
+		return "unsupported_profile_version"
+	case errors.Is(err, profile.ErrInvalidProfile):
+		return "invalid_profile"
+	case errors.Is(err, profile.ErrNotFound):
+		return "profile_not_found"
+	case errors.Is(err, session.ErrSessionNotFound):
+		return "session_not_found"
+	case errors.Is(err, session.ErrRequestIDConflict):
+		return "request_id_conflict"
+	case errors.Is(err, session.ErrInvalidOverlay):
+		return "invalid_overlay"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, session.ErrStartFailed):
+		return "start_failed"
+	default:
+		return "internal_error"
+	}
+}
+
+func writeJSON(w io.Writer, env jsonEnvelope) int {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(env)
+	if env.OK {
+		return 0
+	}
+	return 1
+}
+
+func writeError(streams IO, asJSON bool, cmd, reqID, code string, err error) int {
+	if asJSON {
+		return writeJSON(streams.Out, jsonEnvelope{
+			OK:        false,
+			RequestID: reqID,
+			Command:   cmd,
+			Error: &jsonError{
+				Code:    code,
+				Message: err.Error(),
+			},
+		})
+	}
+	fmt.Fprintf(streams.Err, "error [%s]: %v (request_id: %s)\n", code, err, reqID)
+	return 1
+}
+
+func formatProfileRef(s session.Session) string {
+	if s.ProfileChannel != "" {
+		return s.ProfileName + "@" + s.ProfileChannel
+	}
+	return s.ProfileName
+}
+
+func printSessionDetail(w io.Writer, s session.Session, reqID string) {
+	fmt.Fprintf(w, "session:    %s\n", s.ID)
+	fmt.Fprintf(w, "state:      %s\n", s.State)
+	fmt.Fprintf(w, "profile:    %s (v%d)\n", formatProfileRef(s), s.ProfileVersion)
+	if s.Endpoint != "" {
+		fmt.Fprintf(w, "endpoint:   %s\n", s.Endpoint)
+	}
+	if s.Overlay != "" {
+		fmt.Fprintf(w, "overlay:    %s\n", s.Overlay)
+	}
+	fmt.Fprintf(w, "pid:        %d\n", s.PID)
+	fmt.Fprintf(w, "log:        %s\n", s.LogPath)
+	fmt.Fprintf(w, "opened_by:  %s\n", s.RequestID)
+	fmt.Fprintf(w, "request_id: %s\n", reqID)
+}
+
+func printHelp(w io.Writer) {
+	fmt.Fprint(w, `Nostreka Kottos — A hundred hands for your agents.
+
+Usage:
+  kottos open <profile> [--overlay <path>] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos status [<session-id>] [--all] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos close <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos version [--json]
+
+Profile targets:
+  A path to a profile JSON file, a directory containing kottos.profile.json,
+  or a profile name/reference (e.g. hello-app or hello-app@local) resolved from ./examples or ./profiles.
+`)
+}

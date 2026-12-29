@@ -29,6 +29,28 @@ jobs:
       - name: Test, vet and build
         if: hashFiles('go.mod') != ''
         run: |
-          go test ./...
+          go test -v ./...
           go vet ./...
           go build ./...
+      - name: Example CLI smoke test
+        if: hashFiles('go.mod') != ''
+        run: |
+          state_dir="$(mktemp -d)"
+          trap 'rm -rf "$state_dir"' EXIT
+          go build -o "$state_dir/kottos" ./cmd/kottos
+
+          open_json="$("$state_dir/kottos" open examples/hello-app/kottos.profile.json --state-dir "$state_dir" --request-id ci-open-1 --json)"
+          echo "$open_json"
+          session_id="$(printf '%s' "$open_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print(d["session"]["id"])')"
+          endpoint="$(printf '%s' "$open_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["session"]["endpoint"])')"
+
+          curl -fsS "$endpoint/healthz"
+          "$state_dir/kottos" status "$session_id" --state-dir "$state_dir" --request-id ci-status-1
+          "$state_dir/kottos" close "$session_id" --state-dir "$state_dir" --request-id ci-close-1 --json
+
+          bad_profile="$state_dir/bad.profile.json"
+          printf '{"version":2,"name":"bad","command":["echo","hi"]}\n' > "$bad_profile"
+          if "$state_dir/kottos" open "$bad_profile" --state-dir "$state_dir" --request-id ci-bad-1 --json; then
+            echo "expected unsupported profile version to fail" >&2
+            exit 1
+          fi
