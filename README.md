@@ -24,7 +24,9 @@ Run the included standalone example (`examples/hello-app`):
 ./kottos open examples/hello-app/kottos.profile.json --request-id req-demo-1
 ./kottos status
 ./kottos status --json
-./kottos close <session-id>
+./kottos close <session-id> --result pass --screenshot screenshot.png
+./kottos evidence <session-id> --json
+./kottos evidence export <session-id> --out ./evidence-bundle
 ```
 
 You can also open an example by profile name from the repository root:
@@ -33,16 +35,27 @@ You can also open an example by profile name from the repository root:
 ./kottos open hello-app --json
 ```
 
-All commands (`open`, `status`, `close`, `version`) support:
+All commands (`open`, `status`, `close`, `evidence`, `version`) support:
 
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; see [Retries and recovery](docs/profile-contract.md#retries-and-recovery))
 - `--json`: machine-readable JSON output for both success and error responses
-- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), session logs, and per-session volumes
-- `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`)
+- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), redacted session logs, per-session volumes, and post-close evidence bundles
+- `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`, content digest recorded in evidence)
 - `--policy <file>`: what profiles may request on `open` (default: `~/.config/kottos/policy.json`)
 - `--owner <name>`: session owner recorded in SQLite and passed as `KOTTOS_OWNER` (default: current OS user)
 - `--ttl <duration>`: session lifetime (e.g. `30m`, `60s`; capped by policy `max_ttl_seconds`)
+- `--evidence-ttl <duration>`: post-close evidence retention window on `open` or `close` (default: `1h`; capped by policy `max_evidence_ttl_seconds`)
 - `--max-slots <n>`: maximum concurrent active environments (default: `4`; capped by policy `max_slots`; excess requests fail with `busy`)
+
+## Evidence and artifacts
+
+Kottos collects secret-free logs, versions, input digests (`profile_sha256`, `overlay_sha256`), timings, outcomes, screenshots, and arbitrary artifacts for each session:
+
+- Process output is redacted before it reaches the session log file, and reports/exports redact secrets before returning them.
+- Environments receive a dedicated writable `KOTTOS_ARTIFACTS` directory that survives `close` for the retention window.
+- Callers can attach screenshots and artifacts with `kottos evidence add <session-id> <file>...` or `kottos close <session-id> --result pass|fail --screenshot <file> --artifact <file>`.
+- Export the full bundle (`report.json`, redacted `session.log`, and `artifacts/`) to a directory or `.tar.gz` archive with `kottos evidence export <session-id> --out <path>`.
+- After the post-close retention window expires, evidence files and logs are purged automatically and retrieval returns `evidence_expired`.
 
 ## Permissions
 

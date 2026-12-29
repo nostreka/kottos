@@ -79,7 +79,9 @@ A profile only asks. The person running Kottos grants access in a policy file ou
   "resources": { "memory_mb": 4096, "cpus": 4, "processes": 512 },
   "max_slots": 2,
   "default_ttl_seconds": 1800,
-  "max_ttl_seconds": 3600
+  "max_ttl_seconds": 3600,
+  "default_evidence_ttl_seconds": 3600,
+  "max_evidence_ttl_seconds": 86400
 }
 ```
 
@@ -90,6 +92,8 @@ A profile only asks. The person running Kottos grants access in a policy file ou
 - `max_slots`: Maximum number of concurrent active environments (default: `4`). Requests beyond capacity fail atomically with `busy`.
 - `default_ttl_seconds`: Default session lifetime in seconds when neither `--ttl` nor the profile sets one (default: `1800`).
 - `max_ttl_seconds`: Upper bound on session lifetime. Requests above it fail with `permission_denied`.
+- `default_evidence_ttl_seconds`: Default post-close evidence retention duration in seconds when `--evidence-ttl` is omitted (default: `3600`).
+- `max_evidence_ttl_seconds`: Upper bound on post-close evidence retention. Requests above it fail with `permission_denied`.
 
 Without a policy file only the defaults and the profile's own resource limits apply.
 
@@ -118,6 +122,7 @@ Kottos passes only `env` from the profile, a basic `PATH`, `HOME`, `TMPDIR` and 
 - `KOTTOS_SESSION_ID`: Generated session identifier (`ses_...`).
 - `KOTTOS_PROFILE`: Profile `name`.
 - `KOTTOS_VOLUME`: Dedicated per-session writable volume directory, mounted only into this environment and removed on close or expiry.
+- `KOTTOS_ARTIFACTS`: Dedicated per-session writable artifacts directory, mounted only into this environment and retained after close until `evidence_expires_at`.
 - `KOTTOS_SLOT`: Allocated slot number (`1..max_slots`).
 - `KOTTOS_OWNER`: Recorded session owner.
 - `KOTTOS_OVERLAY`: Resolved path passed to `--overlay`, when set.
@@ -137,9 +142,19 @@ An `open` that fails or is interrupted removes its processes, volume, log and sl
 
 Recovery touches only processes that Kottos started for the session, and volumes in its own state directory that belong to a recorded session.
 
+## Evidence and retention
+
+Each running session collects execution evidence without leaking secrets:
+
+- **Secret redaction**: stdout and stderr from the environment are redacted in real time before writing to the session log. Values of sensitive profile `env` keys (such as `*_SECRET`, `*_TOKEN`, `*_KEY`, `*_PASSWORD`) and common credential patterns (`KEY=value`, `Authorization: Bearer ...`, URL credentials, PEM private keys, JWTs, `ghp_`/`sk-`/`AKIA` tokens) are replaced with `[REDACTED]`. Summaries, startup error tails, and `.log`/`.txt` artifacts are redacted as well.
+- **Inputs, versions, timings and outcome**: `kottos evidence <session-id> --json` returns `kottos_version`, profile version and `sha256`, overlay `sha256`, `request_id`/`close_request_id`, `created_at`, `ready_at`, `startup_ms`, `closed_at`, `duration_ms`, `outcome` (`passed`, `failed`, `canceled`, `expired`, `unknown`), redacted log metadata, and attached screenshots/artifacts.
+- **Screenshots and artifacts**: environments can write files into `KOTTOS_ARTIFACTS`, and callers can attach files via `kottos evidence add <session-id> <file>... [--kind screenshot|artifact]` or `kottos close <session-id> --screenshot <file> --artifact <file>`.
+- **Export**: `kottos evidence export <session-id> --out <dir-or-tar.gz>` writes `report.json`, redacted `session.log`, and `artifacts/`.
+- **Bounded post-close retention**: when a session closes, expires, or stops, its evidence remains retrievable until `evidence_expires_at` (default `1h`, configurable via `--evidence-ttl` and capped by policy `max_evidence_ttl_seconds`). Once expired, Kottos purges the evidence directory and session log file and returns `evidence_expired`. Failed or interrupted `open` attempts clean up their evidence directory immediately.
+
 ## CLI Output Contract
 
-All commands (`open`, `status`, `close`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
+All commands (`open`, `status`, `close`, `evidence`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
 
 Success envelope for single-session commands (`open`, `close`):
 
@@ -183,4 +198,4 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `evidence_expired`, `invalid_artifact`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.

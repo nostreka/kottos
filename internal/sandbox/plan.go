@@ -28,9 +28,10 @@ type Plan struct {
 	workdir     string
 	mounts      []mount
 	tools       []tool
-	hostNetwork bool
-	resources   profile.Resources
-	deadline    time.Time
+	hostNetwork   bool
+	resources     profile.Resources
+	deadline      time.Time
+	redactSecrets []string
 }
 
 type mount struct {
@@ -160,6 +161,11 @@ func (plan *Plan) SetDeadline(deadline time.Time) {
 	plan.deadline = deadline.UTC()
 }
 
+// SetRedactSecrets configures literal secret values to redact from process logs.
+func (plan *Plan) SetRedactSecrets(secrets []string) {
+	plan.redactSecrets = slices.Clone(secrets)
+}
+
 // AddVolume mounts a dedicated per-session writable volume directory into the sandbox.
 func (plan *Plan) AddVolume(volumeDir string) error {
 	real, err := realPath(volumeDir)
@@ -168,6 +174,20 @@ func (plan *Plan) AddVolume(volumeDir string) error {
 	}
 	if err := checkNeverGranted(real); err != nil {
 		return fmt.Errorf("%w: volume directory: %v", ErrDenied, err)
+	}
+	plan.addMount(real, true)
+	slices.SortFunc(plan.mounts, func(a, b mount) int { return strings.Compare(a.path, b.path) })
+	return nil
+}
+
+// AddArtifacts mounts a dedicated per-session writable artifacts directory into the sandbox.
+func (plan *Plan) AddArtifacts(artifactsDir string) error {
+	real, err := realPath(artifactsDir)
+	if err != nil {
+		return fmt.Errorf("%w: artifacts directory: %v", ErrDenied, err)
+	}
+	if err := checkNeverGranted(real); err != nil {
+		return fmt.Errorf("%w: artifacts directory: %v", ErrDenied, err)
 	}
 	plan.addMount(real, true)
 	slices.SortFunc(plan.mounts, func(a, b mount) int { return strings.Compare(a.path, b.path) })

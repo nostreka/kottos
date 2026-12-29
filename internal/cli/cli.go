@@ -35,29 +35,40 @@ type jsonError struct {
 }
 
 type jsonEnvelope struct {
-	OK            bool               `json:"ok"`
-	RequestID     string             `json:"request_id,omitempty"`
-	Command       string             `json:"command,omitempty"`
-	Version       string             `json:"version,omitempty"`
-	Reused        bool               `json:"reused,omitempty"`
-	AlreadyClosed bool               `json:"already_closed,omitempty"`
-	Session       *session.Session   `json:"session,omitempty"`
-	Sessions      *[]session.Session `json:"sessions,omitempty"`
-	Error         *jsonError         `json:"error,omitempty"`
+	OK            bool                    `json:"ok"`
+	RequestID     string                  `json:"request_id,omitempty"`
+	Command       string                  `json:"command,omitempty"`
+	Version       string                  `json:"version,omitempty"`
+	Reused        bool                    `json:"reused,omitempty"`
+	AlreadyClosed bool                    `json:"already_closed,omitempty"`
+	Session       *session.Session        `json:"session,omitempty"`
+	Sessions      *[]session.Session      `json:"sessions,omitempty"`
+	Evidence      *session.EvidenceReport `json:"evidence,omitempty"`
+	Logs          *string                 `json:"logs,omitempty"`
+	Artifacts     []session.ArtifactInfo  `json:"artifacts,omitempty"`
+	Export        *session.ExportResult   `json:"export,omitempty"`
+	Error         *jsonError              `json:"error,omitempty"`
 }
 
 type parsedFlags struct {
-	JSON      bool
-	RequestID string
-	StateDir  string
-	Overlay   string
-	Policy    string
-	Owner     string
-	TTL       string
-	MaxSlots  string
-	All       bool
-	Help      bool
-	Args      []string
+	JSON        bool
+	RequestID   string
+	StateDir    string
+	Overlay     string
+	Policy      string
+	Owner       string
+	TTL         string
+	EvidenceTTL string
+	MaxSlots    string
+	Result      string
+	Summary     string
+	Artifacts   []string
+	Screenshots []string
+	Kind        string
+	Out         string
+	All         bool
+	Help        bool
+	Args        []string
 }
 
 // Run executes the kottos CLI with OS signal handling and returns the process exit code.
@@ -111,8 +122,11 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 	case "close":
 		return runClose(flags, reqID, streams)
 
+	case "evidence":
+		return runEvidence(flags, reqID, streams)
+
 	default:
-		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, version, or help)", cmd))
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, evidence, version, or help)", cmd))
 	}
 }
 
@@ -128,6 +142,15 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid --ttl %q: expected duration >= 1ms (e.g. 30m, 60s)", flags.TTL))
 		}
 		ttl = d
+	}
+
+	var evidenceTTL time.Duration
+	if strings.TrimSpace(flags.EvidenceTTL) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(flags.EvidenceTTL))
+		if err != nil || d < time.Millisecond {
+			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid --evidence-ttl %q: expected duration >= 1ms (e.g. 1h, 30s)", flags.EvidenceTTL))
+		}
+		evidenceTTL = d
 	}
 
 	var maxSlots int
@@ -157,13 +180,15 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 	defer mgr.CloseStore()
 
 	res, err := mgr.Open(ctx, session.OpenOptions{
-		Profile:   p,
-		Policy:    policy,
-		Overlay:   flags.Overlay,
-		RequestID: reqID,
-		Owner:     flags.Owner,
-		TTL:       ttl,
-		MaxSlots:  maxSlots,
+		Profile:       p,
+		Policy:        policy,
+		Overlay:       flags.Overlay,
+		RequestID:     reqID,
+		Owner:         flags.Owner,
+		TTL:           ttl,
+		MaxSlots:      maxSlots,
+		EvidenceTTL:   evidenceTTL,
+		KottosVersion: Version,
 	})
 	if err != nil {
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
@@ -200,6 +225,9 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 	}
 	if res.Session.VolumeDir != "" {
 		fmt.Fprintf(streams.Out, "volume:     %s\n", res.Session.VolumeDir)
+	}
+	if res.Session.ArtifactsDir != "" {
+		fmt.Fprintf(streams.Out, "artifacts:  %s\n", res.Session.ArtifactsDir)
 	}
 	if res.Session.Overlay != "" {
 		fmt.Fprintf(streams.Out, "overlay:    %s\n", res.Session.Overlay)
@@ -282,7 +310,25 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 
 func runClose(flags parsedFlags, reqID string, streams IO) int {
 	if len(flags.Args) != 1 {
-		return writeError(streams, flags.JSON, "close", reqID, "invalid_arguments", errors.New("usage: kottos close <session-id> [--request-id <id>] [--state-dir <dir>] [--json]"))
+		return writeError(streams, flags.JSON, "close", reqID, "invalid_arguments", errors.New("usage: kottos close <session-id> [--result pass|fail|canceled|unknown] [--summary <text>] [--artifact <path>] [--screenshot <path>] [--evidence-ttl <duration>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--json]"))
+	}
+
+	var evidenceTTL time.Duration
+	if strings.TrimSpace(flags.EvidenceTTL) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(flags.EvidenceTTL))
+		if err != nil || d < time.Millisecond {
+			return writeError(streams, flags.JSON, "close", reqID, "invalid_arguments", fmt.Errorf("invalid --evidence-ttl %q: expected duration >= 1ms (e.g. 1h, 30s)", flags.EvidenceTTL))
+		}
+		evidenceTTL = d
+	}
+
+	var policy *sandbox.Policy
+	if flags.Policy != "" || evidenceTTL > 0 {
+		var err error
+		policy, err = sandbox.LoadPolicy(flags.Policy)
+		if err != nil {
+			return writeError(streams, flags.JSON, "close", reqID, errorCode(err), err)
+		}
 	}
 
 	mgr, err := openManager(flags.StateDir)
@@ -291,7 +337,15 @@ func runClose(flags parsedFlags, reqID string, streams IO) int {
 	}
 	defer mgr.CloseStore()
 
-	res, err := mgr.Close(flags.Args[0], reqID)
+	res, err := mgr.CloseWithOptions(flags.Args[0], session.CloseOptions{
+		RequestID:   reqID,
+		Outcome:     flags.Result,
+		Summary:     flags.Summary,
+		Artifacts:   flags.Artifacts,
+		Screenshots: flags.Screenshots,
+		EvidenceTTL: evidenceTTL,
+		Policy:      policy,
+	})
 	if err != nil {
 		return writeError(streams, flags.JSON, "close", reqID, errorCode(err), err)
 	}
@@ -312,8 +366,124 @@ func runClose(flags parsedFlags, reqID string, streams IO) int {
 	}
 	fmt.Fprintf(streams.Out, "session:    %s (%s)\n", res.Session.ID, note)
 	fmt.Fprintf(streams.Out, "state:      %s\n", res.Session.State)
+	if res.Session.Outcome != "" {
+		fmt.Fprintf(streams.Out, "outcome:    %s\n", res.Session.Outcome)
+	}
+	if res.Session.EvidenceExpiresAt != nil && !res.Session.EvidenceExpired {
+		fmt.Fprintf(streams.Out, "evidence_until: %s\n", res.Session.EvidenceExpiresAt.UTC().Format(time.RFC3339))
+	}
 	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
 	return 0
+}
+
+func runEvidence(flags parsedFlags, reqID string, streams IO) int {
+	if len(flags.Args) == 0 {
+		return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence [show|logs|add|export] <session-id> ..."))
+	}
+
+	sub := flags.Args[0]
+	rest := flags.Args[1:]
+	switch sub {
+	case "show", "logs", "add", "export":
+	default:
+		// Shorthand: `kottos evidence <session-id>` means `show`.
+		rest = flags.Args
+		sub = "show"
+	}
+
+	mgr, err := openManager(flags.StateDir)
+	if err != nil {
+		return writeError(streams, flags.JSON, "evidence", reqID, "state_error", err)
+	}
+	defer mgr.CloseStore()
+
+	switch sub {
+	case "show":
+		if len(rest) != 1 {
+			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence [show] <session-id> [--state-dir <dir>] [--json]"))
+		}
+		report, err := mgr.Evidence(rest[0])
+		if err != nil {
+			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
+		}
+		if flags.JSON {
+			return writeJSON(streams.Out, jsonEnvelope{
+				OK:        true,
+				RequestID: reqID,
+				Command:   "evidence",
+				Evidence:  report,
+			})
+		}
+		printEvidenceReport(streams.Out, *report, reqID)
+		return 0
+
+	case "logs":
+		if len(rest) != 1 {
+			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence logs <session-id> [--state-dir <dir>] [--json]"))
+		}
+		logText, err := mgr.EvidenceLogs(rest[0])
+		if err != nil {
+			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
+		}
+		if flags.JSON {
+			return writeJSON(streams.Out, jsonEnvelope{
+				OK:        true,
+				RequestID: reqID,
+				Command:   "evidence",
+				Logs:      &logText,
+			})
+		}
+		fmt.Fprint(streams.Out, logText)
+		if logText != "" && !strings.HasSuffix(logText, "\n") {
+			fmt.Fprintln(streams.Out)
+		}
+		return 0
+
+	case "add":
+		if len(rest) < 2 {
+			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence add <session-id> <file>... [--kind artifact|screenshot] [--state-dir <dir>] [--json]"))
+		}
+		added, err := mgr.AddArtifacts(rest[0], rest[1:], flags.Kind)
+		if err != nil {
+			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
+		}
+		if flags.JSON {
+			return writeJSON(streams.Out, jsonEnvelope{
+				OK:        true,
+				RequestID: reqID,
+				Command:   "evidence",
+				Artifacts: added,
+			})
+		}
+		for _, a := range added {
+			fmt.Fprintf(streams.Out, "added %s: %s (%d bytes, sha256=%s)\n", a.Kind, a.Path, a.SizeBytes, a.SHA256)
+		}
+		fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
+		return 0
+
+	case "export":
+		if len(rest) != 1 || strings.TrimSpace(flags.Out) == "" {
+			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence export <session-id> --out <dir-or-tar.gz> [--state-dir <dir>] [--json]"))
+		}
+		res, err := mgr.ExportEvidence(rest[0], flags.Out)
+		if err != nil {
+			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
+		}
+		if flags.JSON {
+			return writeJSON(streams.Out, jsonEnvelope{
+				OK:        true,
+				RequestID: reqID,
+				Command:   "evidence",
+				Export:    res,
+			})
+		}
+		fmt.Fprintf(streams.Out, "exported:   %s (%s)\n", res.OutputPath, res.Format)
+		fmt.Fprintf(streams.Out, "files:      %d (%d bytes)\n", res.FilesCount, res.TotalBytes)
+		fmt.Fprintf(streams.Out, "session:    %s (%s, outcome=%s)\n", res.Report.SessionID, res.Report.State, res.Report.Outcome)
+		fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
+		return 0
+	}
+	return 1
 }
 
 func openManager(stateDir string) (*session.Manager, error) {
@@ -397,12 +567,61 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.TTL = v
 				i = next
+			case "--evidence-ttl":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.EvidenceTTL = v
+				i = next
 			case "--max-slots":
 				v, next, err := takeFlagValue(name, value, hasEq, args, i)
 				if err != nil {
 					return cmd, flags, err
 				}
 				flags.MaxSlots = v
+				i = next
+			case "--result", "--outcome":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Result = v
+				i = next
+			case "--summary":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Summary = v
+				i = next
+			case "--artifact":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Artifacts = append(flags.Artifacts, v)
+				i = next
+			case "--screenshot":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Screenshots = append(flags.Screenshots, v)
+				i = next
+			case "--kind":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Kind = v
+				i = next
+			case "--out", "-o":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Out = v
 				i = next
 			default:
 				return cmd, flags, fmt.Errorf("unknown flag %q", name)
@@ -455,6 +674,10 @@ func errorCode(err error) string {
 		return "profile_not_found"
 	case errors.Is(err, session.ErrSessionNotFound):
 		return "session_not_found"
+	case errors.Is(err, session.ErrEvidenceExpired):
+		return "evidence_expired"
+	case errors.Is(err, session.ErrInvalidArtifact):
+		return "invalid_artifact"
 	case errors.Is(err, session.ErrRequestIDConflict):
 		return "request_id_conflict"
 	case errors.Is(err, session.ErrSessionStarting):
@@ -534,6 +757,15 @@ func printSessionDetail(w io.Writer, s session.Session, reqID string) {
 	if s.VolumeDir != "" {
 		fmt.Fprintf(w, "volume:     %s\n", s.VolumeDir)
 	}
+	if s.ArtifactsDir != "" {
+		fmt.Fprintf(w, "artifacts:  %s\n", s.ArtifactsDir)
+	}
+	if s.Outcome != "" {
+		fmt.Fprintf(w, "outcome:    %s\n", s.Outcome)
+	}
+	if s.EvidenceExpiresAt != nil && !s.EvidenceExpired {
+		fmt.Fprintf(w, "evidence_until: %s\n", s.EvidenceExpiresAt.UTC().Format(time.RFC3339))
+	}
 	if s.Overlay != "" {
 		fmt.Fprintf(w, "overlay:    %s\n", s.Overlay)
 	}
@@ -546,13 +778,47 @@ func printSessionDetail(w io.Writer, s session.Session, reqID string) {
 	fmt.Fprintf(w, "request_id: %s\n", reqID)
 }
 
+func printEvidenceReport(w io.Writer, r session.EvidenceReport, reqID string) {
+	fmt.Fprintf(w, "session:        %s\n", r.SessionID)
+	fmt.Fprintf(w, "state:          %s\n", r.State)
+	fmt.Fprintf(w, "outcome:        %s\n", r.Outcome)
+	if r.Summary != "" {
+		fmt.Fprintf(w, "summary:        %s\n", r.Summary)
+	}
+	if r.KottosVersion != "" {
+		fmt.Fprintf(w, "kottos_version: %s\n", r.KottosVersion)
+	}
+	fmt.Fprintf(w, "profile:        %s (v%d, sha256=%s)\n", r.Profile.Name, r.Profile.Version, r.Profile.SHA256)
+	if r.Overlay != nil {
+		fmt.Fprintf(w, "overlay:        %s (sha256=%s)\n", r.Overlay.Path, r.Overlay.SHA256)
+	}
+	fmt.Fprintf(w, "opened_by:      %s\n", r.RequestID)
+	if r.CloseRequestID != "" {
+		fmt.Fprintf(w, "closed_by:      %s\n", r.CloseRequestID)
+	}
+	fmt.Fprintf(w, "duration_ms:    %d (startup_ms=%d)\n", r.Timings.DurationMS, r.Timings.StartupMS)
+	if r.Timings.EvidenceExpiresAt != nil {
+		fmt.Fprintf(w, "expires_at:     %s\n", r.Timings.EvidenceExpiresAt.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintf(w, "log:            %d bytes, %d lines (redacted)\n", r.Log.SizeBytes, r.Log.Lines)
+	fmt.Fprintf(w, "artifacts:      %d (%d screenshots)\n", r.ArtifactsCount, r.ScreenshotsCount)
+	for _, a := range r.Artifacts {
+		fmt.Fprintf(w, "  - [%s] %s (%d bytes, sha256=%s)\n", a.Kind, a.Path, a.SizeBytes, a.SHA256)
+	}
+	fmt.Fprintf(w, "request_id:     %s\n", reqID)
+}
+
 func printHelp(w io.Writer) {
 	fmt.Fprint(w, `Nostreka Kottos — A hundred hands for your agents.
 
 Usage:
-  kottos open <profile> [--overlay <path>] [--policy <file>] [--owner <name>] [--ttl <duration>] [--max-slots <n>] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos open <profile> [--overlay <path>] [--policy <file>] [--owner <name>] [--ttl <duration>] [--evidence-ttl <duration>] [--max-slots <n>] [--request-id <id>] [--state-dir <dir>] [--json]
   kottos status [<session-id>] [--all] [--request-id <id>] [--state-dir <dir>] [--json]
-  kottos close <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos close <session-id> [--result pass|fail|canceled|unknown] [--summary <text>] [--artifact <path>] [--screenshot <path>] [--evidence-ttl <duration>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos evidence [show] <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos evidence logs <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos evidence add <session-id> <file>... [--kind artifact|screenshot] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos evidence export <session-id> --out <dir-or-tar.gz> [--request-id <id>] [--state-dir <dir>] [--json]
   kottos version [--json]
 
 Profile targets:

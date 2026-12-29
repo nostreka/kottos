@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/nostreka/kottos/internal/redact"
 )
 
 const initArg = "__sandbox-init"
@@ -28,6 +30,8 @@ type initConfig struct {
 	ForwardPort int `json:"forward_port,omitempty"`
 	// DeadlineUnixNano terminates the environment at this UTC Unix nanosecond timestamp when positive.
 	DeadlineUnixNano int64 `json:"deadline_unix_nano,omitempty"`
+	// RedactSecrets holds literal secret values to redact from stdout/stderr before writing to the log.
+	RedactSecrets []string `json:"redact_secrets,omitempty"`
 }
 
 // RunInit takes over when this process was started by Plan.Start inside an
@@ -71,9 +75,12 @@ func runInit() (int, error) {
 		go forward(listener, net.JoinHostPort("127.0.0.1", strconv.Itoa(config.ForwardPort)))
 	}
 
+	logWriter := redact.NewLineWriter(os.Stdout, redact.New(config.RedactSecrets...))
+	defer func() { _ = logWriter.Close() }()
+
 	cmd := exec.Command(config.Command[0], config.Command[1:]...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
 	if err = cmd.Start(); err != nil {
 		return 127, err
 	}

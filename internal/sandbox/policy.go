@@ -45,6 +45,10 @@ type Policy struct {
 	DefaultTTLSeconds int `json:"default_ttl_seconds,omitempty"`
 	// MaxTTLSeconds caps the lifetime any session may request.
 	MaxTTLSeconds int `json:"max_ttl_seconds,omitempty"`
+	// DefaultEvidenceTTLSeconds is the default post-close evidence retention duration.
+	DefaultEvidenceTTLSeconds int `json:"default_evidence_ttl_seconds,omitempty"`
+	// MaxEvidenceTTLSeconds caps the post-close evidence retention duration.
+	MaxEvidenceTTLSeconds int `json:"max_evidence_ttl_seconds,omitempty"`
 
 	// SourcePath is the resolved path of the loaded file.
 	SourcePath string `json:"-"`
@@ -123,6 +127,12 @@ func (p *Policy) validate() error {
 	}
 	if p.DefaultTTLSeconds > 0 && p.MaxTTLSeconds > 0 && p.DefaultTTLSeconds > p.MaxTTLSeconds {
 		return fmt.Errorf("default_ttl_seconds (%d) exceeds max_ttl_seconds (%d)", p.DefaultTTLSeconds, p.MaxTTLSeconds)
+	}
+	if p.DefaultEvidenceTTLSeconds < 0 || p.MaxEvidenceTTLSeconds < 0 {
+		return errors.New("evidence_ttl_seconds limits must be >= 0")
+	}
+	if p.DefaultEvidenceTTLSeconds > 0 && p.MaxEvidenceTTLSeconds > 0 && p.DefaultEvidenceTTLSeconds > p.MaxEvidenceTTLSeconds {
+		return fmt.Errorf("default_evidence_ttl_seconds (%d) exceeds max_evidence_ttl_seconds (%d)", p.DefaultEvidenceTTLSeconds, p.MaxEvidenceTTLSeconds)
 	}
 	return p.Resources.Validate()
 }
