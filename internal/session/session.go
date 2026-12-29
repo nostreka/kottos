@@ -4,12 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -25,9 +26,18 @@ import (
 type State string
 
 const (
-	StateRunning State = "running"
-	StateStopped State = "stopped"
-	StateClosed  State = "closed"
+	StateStarting State = "starting"
+	StateRunning  State = "running"
+	StateStopped  State = "stopped"
+	StateClosed   State = "closed"
+	StateExpired  State = "expired"
+)
+
+const (
+	// DefaultMaxSlots is the default concurrency limit when neither CLI nor policy sets one.
+	DefaultMaxSlots = 4
+	// DefaultTTL is the default session lifetime when neither CLI, profile, nor policy sets one.
+	DefaultTTL = 30 * time.Minute
 )
 
 var (
@@ -35,29 +45,39 @@ var (
 	ErrRequestIDConflict = errors.New("request_id conflict")
 	ErrInvalidOverlay    = errors.New("invalid overlay path")
 	ErrStartFailed       = errors.New("failed to start environment")
+	ErrBusy              = errors.New("all slots are busy")
+	ErrInvalidOption     = errors.New("invalid option")
 )
 
 // Session is the persisted record for a local Kottos environment instance.
 type Session struct {
-	ID                string     `json:"id"`
-	State             State      `json:"state"`
-	ProfileName       string     `json:"profile_name"`
-	ProfileVersion    int        `json:"profile_version"`
-	ProfileChannel    string     `json:"profile_channel,omitempty"`
-	ProfilePath       string     `json:"profile_path"`
-	Overlay           string     `json:"overlay,omitempty"`
-	RequestID         string     `json:"request_id"`
-	CloseRequestID    string     `json:"close_request_id,omitempty"`
-	PID               int        `json:"pid"`
-	PGID              int        `json:"pgid"`
-	BootID            string     `json:"boot_id,omitempty"`
-	ProcessStartTicks uint64     `json:"process_start_ticks,omitempty"`
-	Port              int        `json:"port,omitempty"`
-	Endpoint          string     `json:"endpoint,omitempty"`
-	LogPath           string     `json:"log_path"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
-	ClosedAt          *time.Time `json:"closed_at,omitempty"`
+	ID                string             `json:"id"`
+	Slot              int                `json:"slot,omitempty"`
+	State             State              `json:"state"`
+	Owner             string             `json:"owner,omitempty"`
+	ProfileName       string             `json:"profile_name"`
+	ProfileVersion    int                `json:"profile_version"`
+	ProfileChannel    string             `json:"profile_channel,omitempty"`
+	ProfilePath       string             `json:"profile_path"`
+	WorkDir           string             `json:"work_dir,omitempty"`
+	VolumeDir         string             `json:"volume_dir,omitempty"`
+	Network           string             `json:"network,omitempty"`
+	Overlay           string             `json:"overlay,omitempty"`
+	RequestID         string             `json:"request_id"`
+	CloseRequestID    string             `json:"close_request_id,omitempty"`
+	PID               int                `json:"pid"`
+	PGID              int                `json:"pgid"`
+	BootID            string             `json:"boot_id,omitempty"`
+	ProcessStartTicks uint64             `json:"process_start_ticks,omitempty"`
+	Port              int                `json:"port,omitempty"`
+	Endpoint          string             `json:"endpoint,omitempty"`
+	LogPath           string             `json:"log_path"`
+	TTLSeconds        int                `json:"ttl_seconds,omitempty"`
+	ExpiresAt         *time.Time         `json:"expires_at,omitempty"`
+	Limits            *profile.Resources `json:"limits,omitempty"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
+	ClosedAt          *time.Time         `json:"closed_at,omitempty"`
 }
 
 // OpenOptions configures Manager.Open.
@@ -67,6 +87,9 @@ type OpenOptions struct {
 	Policy    *sandbox.Policy
 	Overlay   string
 	RequestID string
+	Owner     string
+	TTL       time.Duration
+	MaxSlots  int
 }
 
 // OpenResult is returned by Manager.Open.
@@ -84,9 +107,10 @@ type CloseResult struct {
 // Manager coordinates local environment sessions under a state directory.
 type Manager struct {
 	StateDir string
+	store    *store
 }
 
-// NewManager creates a Manager backed by stateDir.
+// NewManager creates a Manager backed by SQLite inside stateDir.
 func NewManager(stateDir string) (*Manager, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return nil, errors.New("state directory must not be empty")
@@ -95,10 +119,24 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Join(absDir, "sessions"), 0o755); err != nil {
-		return nil, fmt.Errorf("create state directory: %w", err)
+	for _, sub := range []string{"sessions", "volumes"} {
+		if err := os.MkdirAll(filepath.Join(absDir, sub), 0o755); err != nil {
+			return nil, fmt.Errorf("create state directory: %w", err)
+		}
 	}
-	return &Manager{StateDir: absDir}, nil
+	st, err := openStore(filepath.Join(absDir, "kottos.db"))
+	if err != nil {
+		return nil, err
+	}
+	return &Manager{StateDir: absDir, store: st}, nil
+}
+
+// CloseStore closes the underlying SQLite database connection.
+func (m *Manager) CloseStore() error {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	return m.store.close()
 }
 
 // DefaultStateDir returns the default per-user state directory for Kottos.
@@ -143,6 +181,21 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		}
 	}
 
+	owner, err := resolveOwner(opts.Owner)
+	if err != nil {
+		return nil, err
+	}
+
+	maxSlots, err := resolveMaxSlots(opts.MaxSlots, opts.Policy)
+	if err != nil {
+		return nil, err
+	}
+
+	ttl, err := resolveTTL(opts.TTL, opts.Profile, opts.Policy)
+	if err != nil {
+		return nil, err
+	}
+
 	var overlayAbs string
 	if strings.TrimSpace(opts.Overlay) != "" {
 		abs, err := filepath.Abs(opts.Overlay)
@@ -155,25 +208,11 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		overlayAbs = abs
 	}
 
-	existing, err := m.List(true)
-	if err != nil {
-		return nil, err
-	}
-	for _, s := range existing {
-		if s.RequestID != reqID {
-			continue
-		}
-		if s.State == StateRunning && s.ProfileName == opts.Profile.Name && s.ProfilePath == opts.Profile.SourcePath && s.Overlay == overlayAbs {
-			return &OpenResult{Session: s, Reused: true}, nil
-		}
-		return nil, fmt.Errorf("%w: request_id %q is already associated with session %s (state=%s)", ErrRequestIDConflict, reqID, s.ID, s.State)
-	}
-
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	// Refuse before anything is created or started.
+	// Refuse boundary violations before creating any directory or reserving a slot.
 	plan, err := sandbox.NewPlan(sandbox.Request{
 		Profile:  opts.Profile,
 		Policy:   opts.Policy,
@@ -184,28 +223,97 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		return nil, err
 	}
 
+	// Reap expired or externally stopped sessions so their slots are available.
+	if err := m.reconcileAll(); err != nil {
+		return nil, err
+	}
+
 	sessionID, err := NewID("ses", 6)
 	if err != nil {
 		return nil, err
 	}
 
+	now := time.Now().UTC()
+	expiresAt := now.Add(ttl)
+	ttlSeconds := int(math.Ceil(ttl.Seconds()))
+	if ttlSeconds < 1 {
+		ttlSeconds = 1
+	}
+
+	volumeDir := m.volumePath(sessionID)
+	logPath := m.logPath(sessionID)
+
+	var limits *profile.Resources
+	if r := plan.Resources(); r != (profile.Resources{}) {
+		rCopy := r
+		limits = &rCopy
+	}
+
+	candidate := Session{
+		ID:             sessionID,
+		State:          StateStarting,
+		Owner:          owner,
+		ProfileName:    opts.Profile.Name,
+		ProfileVersion: opts.Profile.Version,
+		ProfileChannel: opts.Profile.Channel,
+		ProfilePath:    opts.Profile.SourcePath,
+		WorkDir:        opts.Profile.ResolvedWorkdir,
+		VolumeDir:      volumeDir,
+		Network:        plan.Network(),
+		Overlay:        overlayAbs,
+		RequestID:      reqID,
+		LogPath:        logPath,
+		TTLSeconds:     ttlSeconds,
+		ExpiresAt:      &expiresAt,
+		Limits:         limits,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+
+	res, err := m.store.reserveSlot(ctx, candidate, maxSlots)
+	if err != nil {
+		return nil, err
+	}
+	if res.Reused {
+		return &OpenResult{Session: res.Session, Reused: true}, nil
+	}
+	slot := res.Session.Slot
+
+	releaseReservation := func() {
+		_ = m.store.deleteSession(sessionID)
+		_ = os.RemoveAll(volumeDir)
+		_ = os.Remove(logPath)
+	}
+
+	if err := os.MkdirAll(volumeDir, 0o700); err != nil {
+		releaseReservation()
+		return nil, fmt.Errorf("%w: create volume directory: %v", ErrStartFailed, err)
+	}
+	if err := plan.AddVolume(volumeDir); err != nil {
+		releaseReservation()
+		return nil, err
+	}
+	plan.SetTTL(ttl)
+
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
+		releaseReservation()
 		return nil, fmt.Errorf("%w: allocate port: %v", ErrStartFailed, err)
 	}
 	defer listener.Close()
 	port := listener.Addr().(*net.TCPAddr).Port
 
-	logPath := m.logPath(sessionID)
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
+		releaseReservation()
 		return nil, fmt.Errorf("%w: create log file: %v", ErrStartFailed, err)
 	}
 
-	cmd, err := plan.Start(buildEnv(opts.Profile, port, overlayAbs, sessionID), sessionEnv(sessionID), listener, logFile)
+	env := buildEnv(opts.Profile, port, overlayAbs, sessionID, volumeDir, slot, owner)
+	cmd, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
 	if err != nil {
 		_ = logFile.Close()
-		_ = os.Remove(logPath)
+		releaseReservation()
 		if errors.Is(err, sandbox.ErrUnavailable) {
 			return nil, err
 		}
@@ -228,8 +336,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		case <-waitDone:
 		case <-time.After(1 * time.Second):
 		}
-		_ = os.Remove(m.sessionPath(sessionID))
-		_ = os.Remove(logPath)
+		releaseReservation()
 	}
 
 	var endpoint string
@@ -275,26 +382,18 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		endpoint = fmt.Sprintf("http://127.0.0.1:%d", port)
 	}
 
-	now := time.Now().UTC()
-	sess := Session{
-		ID:                sessionID,
-		State:             StateRunning,
-		ProfileName:       opts.Profile.Name,
-		ProfileVersion:    opts.Profile.Version,
-		ProfileChannel:    opts.Profile.Channel,
-		ProfilePath:       opts.Profile.SourcePath,
-		Overlay:           overlayAbs,
-		RequestID:         reqID,
-		PID:               pid,
-		PGID:              pgid,
-		BootID:            bootID,
-		ProcessStartTicks: startTicks,
-		Port:              port,
-		Endpoint:          endpoint,
-		LogPath:           logPath,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}
+	readyAt := time.Now().UTC()
+	readyExpires := readyAt.Add(ttl)
+	sess := res.Session
+	sess.State = StateRunning
+	sess.PID = pid
+	sess.PGID = pgid
+	sess.BootID = bootID
+	sess.ProcessStartTicks = startTicks
+	sess.Port = port
+	sess.Endpoint = endpoint
+	sess.ExpiresAt = &readyExpires
+	sess.UpdatedAt = readyAt
 
 	if err := m.saveSession(sess); err != nil {
 		cleanup()
@@ -304,9 +403,9 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	return &OpenResult{Session: sess}, nil
 }
 
-// Get returns a single session by ID, reconciling liveness against the OS.
+// Get returns a single session by ID, reconciling liveness and TTL against the OS.
 func (m *Manager) Get(id string) (*Session, error) {
-	sess, err := m.loadSession(id)
+	sess, err := m.store.getSession(id)
 	if err != nil {
 		return nil, err
 	}
@@ -317,32 +416,20 @@ func (m *Manager) Get(id string) (*Session, error) {
 	return &reconciled, nil
 }
 
-// List returns sessions sorted newest-first. When includeClosed is false, closed sessions are omitted.
+// List returns sessions sorted newest-first. When includeClosed is false, closed and expired sessions are omitted.
 func (m *Manager) List(includeClosed bool) ([]Session, error) {
-	dir := filepath.Join(m.StateDir, "sessions")
-	entries, err := os.ReadDir(dir)
+	all, err := m.store.listSessions()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []Session{}, nil
-		}
-		return nil, fmt.Errorf("read sessions directory: %w", err)
+		return nil, err
 	}
 
-	sessions := make([]Session, 0, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), ".json")
-		sess, err := m.loadSession(id)
-		if err != nil {
-			continue
-		}
-		reconciled, changed := m.reconcile(*sess)
+	sessions := make([]Session, 0, len(all))
+	for _, sess := range all {
+		reconciled, changed := m.reconcile(sess)
 		if changed {
 			_ = m.saveSession(reconciled)
 		}
-		if !includeClosed && reconciled.State == StateClosed {
+		if !includeClosed && (reconciled.State == StateClosed || reconciled.State == StateExpired) {
 			continue
 		}
 		sessions = append(sessions, reconciled)
@@ -357,17 +444,20 @@ func (m *Manager) List(includeClosed bool) ([]Session, error) {
 	return sessions, nil
 }
 
-// Close stops the session's process group and marks the session closed.
+// Close stops the session's process group, cleans up its volume, releases its slot, and marks the session closed.
 func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
-	sess, err := m.loadSession(id)
+	sess, err := m.store.getSession(id)
 	if err != nil {
 		return nil, err
 	}
-	if sess.State == StateClosed {
+	if sess.State == StateClosed || sess.State == StateExpired {
+		if sess.VolumeDir != "" {
+			_ = os.RemoveAll(sess.VolumeDir)
+		}
 		return &CloseResult{Session: *sess, AlreadyClosed: true}, nil
 	}
 
-	if sess.State == StateRunning && isSessionGroupOwned(*sess) {
+	if (sess.State == StateRunning || sess.State == StateStarting) && isSessionGroupOwned(*sess) {
 		pgid := sess.PGID
 		if pgid <= 0 {
 			pgid = sess.PID
@@ -375,8 +465,13 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 		terminateProcessGroup(pgid, 3*time.Second)
 	}
 
+	if sess.VolumeDir != "" {
+		_ = os.RemoveAll(sess.VolumeDir)
+	}
+
 	now := time.Now().UTC()
 	sess.State = StateClosed
+	sess.Slot = 0
 	sess.UpdatedAt = now
 	sess.ClosedAt = &now
 	if strings.TrimSpace(requestID) != "" {
@@ -389,76 +484,129 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 	return &CloseResult{Session: *sess}, nil
 }
 
+func (m *Manager) reconcileAll() error {
+	all, err := m.store.listSessions()
+	if err != nil {
+		return err
+	}
+	for _, sess := range all {
+		if reconciled, changed := m.reconcile(sess); changed {
+			_ = m.saveSession(reconciled)
+		}
+	}
+	return nil
+}
+
 func (m *Manager) reconcile(s Session) (Session, bool) {
 	if s.State != StateRunning {
 		return s, false
 	}
+	now := time.Now().UTC()
+	if s.ExpiresAt != nil && !now.Before(*s.ExpiresAt) {
+		if isSessionGroupOwned(s) {
+			pgid := s.PGID
+			if pgid <= 0 {
+				pgid = s.PID
+			}
+			terminateProcessGroup(pgid, 2*time.Second)
+		}
+		if s.VolumeDir != "" {
+			_ = os.RemoveAll(s.VolumeDir)
+		}
+		s.State = StateExpired
+		s.Slot = 0
+		s.UpdatedAt = now
+		s.ClosedAt = &now
+		return s, true
+	}
 	if !isSessionGroupOwned(s) {
+		if s.VolumeDir != "" {
+			_ = os.RemoveAll(s.VolumeDir)
+		}
 		s.State = StateStopped
-		s.UpdatedAt = time.Now().UTC()
+		s.Slot = 0
+		s.UpdatedAt = now
 		return s, true
 	}
 	return s, false
-}
-
-func (m *Manager) sessionPath(id string) string {
-	return filepath.Join(m.StateDir, "sessions", id+".json")
 }
 
 func (m *Manager) logPath(id string) string {
 	return filepath.Join(m.StateDir, "sessions", id+".log")
 }
 
-func (m *Manager) loadSession(id string) (*Session, error) {
-	if strings.TrimSpace(id) == "" || strings.ContainsAny(id, `/\`) {
-		return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, id)
-	}
-	data, err := os.ReadFile(m.sessionPath(id))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: %q", ErrSessionNotFound, id)
-		}
-		return nil, fmt.Errorf("read session %s: %w", id, err)
-	}
-	var sess Session
-	if err := json.Unmarshal(data, &sess); err != nil {
-		return nil, fmt.Errorf("decode session %s: %w", id, err)
-	}
-	return &sess, nil
+func (m *Manager) volumePath(id string) string {
+	return filepath.Join(m.StateDir, "volumes", id)
 }
 
 func (m *Manager) saveSession(sess Session) error {
-	dir := filepath.Join(m.StateDir, "sessions")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(sess, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
+	return m.store.saveSession(sess)
+}
 
-	tmp, err := os.CreateTemp(dir, sess.ID+".*.tmp")
-	if err != nil {
-		return err
+func resolveOwner(requested string) (string, error) {
+	owner := strings.TrimSpace(requested)
+	if owner == "" {
+		if u, err := user.Current(); err == nil && strings.TrimSpace(u.Username) != "" {
+			owner = strings.TrimSpace(u.Username)
+		} else if envUser := strings.TrimSpace(os.Getenv("USER")); envUser != "" {
+			owner = envUser
+		} else {
+			owner = "local"
+		}
 	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
+	if strings.ContainsAny(owner, "\x00\r\n") {
+		return "", fmt.Errorf("%w: owner %q contains invalid characters", ErrInvalidOption, owner)
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
+	return owner, nil
+}
+
+func resolveMaxSlots(requested int, policy *sandbox.Policy) (int, error) {
+	if requested < 0 {
+		return 0, fmt.Errorf("%w: max_slots must be > 0", ErrInvalidOption)
 	}
-	return os.Rename(tmpPath, m.sessionPath(sess.ID))
+	policyMax := 0
+	if policy != nil {
+		policyMax = policy.MaxSlots
+	}
+	if policyMax > 0 && requested > policyMax {
+		return 0, fmt.Errorf("%w: requested max_slots %d exceeds policy limit %d", sandbox.ErrDenied, requested, policyMax)
+	}
+	if requested > 0 {
+		return requested, nil
+	}
+	if policyMax > 0 {
+		return policyMax, nil
+	}
+	return DefaultMaxSlots, nil
+}
+
+func resolveTTL(requested time.Duration, p *profile.Profile, policy *sandbox.Policy) (time.Duration, error) {
+	if requested < 0 {
+		return 0, fmt.Errorf("%w: ttl must be positive", ErrInvalidOption)
+	}
+	ttl := requested
+	if ttl == 0 && p != nil && p.TTLSeconds > 0 {
+		ttl = time.Duration(p.TTLSeconds) * time.Second
+	}
+	if ttl == 0 && policy != nil && policy.DefaultTTLSeconds > 0 {
+		ttl = time.Duration(policy.DefaultTTLSeconds) * time.Second
+	}
+	if ttl == 0 {
+		ttl = DefaultTTL
+	}
+	if policy != nil && policy.MaxTTLSeconds > 0 {
+		maxTTL := time.Duration(policy.MaxTTLSeconds) * time.Second
+		if ttl > maxTTL {
+			return 0, fmt.Errorf("%w: requested TTL %s exceeds policy limit %s", sandbox.ErrDenied, ttl, maxTTL)
+		}
+	}
+	return ttl, nil
 }
 
 // buildEnv returns the variables of the environment. Those of the caller stay
 // out, because they often hold credentials.
-func buildEnv(p *profile.Profile, port int, overlay string, sessionID string) []string {
-	env := make([]string, 0, len(p.Env)+4)
+func buildEnv(p *profile.Profile, port int, overlay, sessionID, volumeDir string, slot int, owner string) []string {
+	env := make([]string, 0, len(p.Env)+7)
 	for k, v := range p.Env {
 		env = append(env, k+"="+v)
 	}
@@ -467,6 +615,9 @@ func buildEnv(p *profile.Profile, port int, overlay string, sessionID string) []
 		fmt.Sprintf("%s=%d", p.EffectivePortEnv(), port),
 		sessionEnv(sessionID),
 		"KOTTOS_PROFILE="+p.Name,
+		"KOTTOS_VOLUME="+volumeDir,
+		"KOTTOS_SLOT="+strconv.Itoa(slot),
+		"KOTTOS_OWNER="+owner,
 	)
 	if overlay != "" {
 		env = append(env, "KOTTOS_OVERLAY="+overlay)

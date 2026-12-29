@@ -37,9 +37,12 @@ All commands (`open`, `status`, `close`, `version`) support:
 
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; repeated `open` with the same active `request-id` reuses the running session)
 - `--json`: machine-readable JSON output for both success and error responses
-- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`)
+- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), session logs, and per-session volumes
 - `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`)
 - `--policy <file>`: what profiles may request on `open` (default: `~/.config/kottos/policy.json`)
+- `--owner <name>`: session owner recorded in SQLite and passed as `KOTTOS_OWNER` (default: current OS user)
+- `--ttl <duration>`: session lifetime (e.g. `30m`, `60s`; capped by policy `max_ttl_seconds`)
+- `--max-slots <n>`: maximum concurrent active environments (default: `4`; capped by policy `max_slots`; excess requests fail with `busy`)
 
 ## Permissions
 

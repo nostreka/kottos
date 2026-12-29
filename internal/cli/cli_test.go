@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -284,4 +287,132 @@ func TestCLIPermissions(t *testing.T) {
 	if code, _, stderr := runCLI("close", resp.Session.ID, "--state-dir", stateDir); code != 0 {
 		t.Fatal(stderr)
 	}
+}
+
+func TestCLIThreeParallelProcessesWithTwoSlotsAndReuse(t *testing.T) {
+	tmp := t.TempDir()
+	kottosBin := filepath.Join(tmp, "kottos")
+	build := exec.Command("go", "build", "-o", kottosBin, "../../cmd/kottos")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build kottos: %v\n%s", err, out)
+	}
+
+	projectDir := filepath.Join(tmp, "project")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	appBin := filepath.Join(projectDir, "hello-app")
+	buildApp := exec.Command("go", "build", "-o", appBin, ".")
+	buildApp.Dir = "../../examples/hello-app"
+	if out, err := buildApp.CombinedOutput(); err != nil {
+		t.Fatalf("build hello-app: %v\n%s", err, out)
+	}
+	profilePath := filepath.Join(projectDir, "kottos.profile.json")
+	profileJSON := fmt.Sprintf(`{
+  "version": 1,
+  "name": "hello-bin",
+  "command": [%q],
+  "healthcheck": {"path": "/healthz", "timeout_seconds": 10}
+}`, appBin)
+	if err := os.WriteFile(profilePath, []byte(profileJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(tmp, "state")
+
+	type procResult struct {
+		exitCode int
+		env      jsonEnvelope
+		raw      string
+	}
+	results := make([]procResult, 3)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 3 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			cmd := exec.Command(
+				kottosBin, "open", profilePath,
+				"--state-dir", stateDir,
+				"--max-slots", "2",
+				"--owner", fmt.Sprintf("cli-agent-%d", idx),
+				"--ttl", "2m",
+				"--request-id", fmt.Sprintf("req-proc-%d", idx),
+				"--json",
+			)
+			out, err := cmd.Output()
+			exitCode := 0
+			if err != nil {
+				var ee *exec.ExitError
+				if !errors.As(err, &ee) {
+					results[idx] = procResult{exitCode: -1, raw: err.Error()}
+					return
+				}
+				exitCode = ee.ExitCode()
+			}
+			var env jsonEnvelope
+			_ = json.Unmarshal(out, &env)
+			results[idx] = procResult{exitCode: exitCode, env: env, raw: string(out)}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var opened []jsonEnvelope
+	var busyCount int
+	for i, r := range results {
+		if r.exitCode == 0 && r.env.OK && r.env.Session != nil {
+			opened = append(opened, r.env)
+			id := r.env.Session.ID
+			t.Cleanup(func() {
+				_ = exec.Command(kottosBin, "close", id, "--state-dir", stateDir).Run()
+			})
+			continue
+		}
+		if r.exitCode != 0 && !r.env.OK && r.env.Error != nil && r.env.Error.Code == "busy" {
+			busyCount++
+			continue
+		}
+		t.Fatalf("process %d unexpected result (exit=%d): %s", i, r.exitCode, r.raw)
+	}
+
+	if len(opened) != 2 || busyCount != 1 {
+		t.Fatalf("expected 2 opened and 1 busy across 3 parallel CLI processes, got %d opened and %d busy", len(opened), busyCount)
+	}
+
+	s1, s2 := opened[0].Session, opened[1].Session
+	if s1.Endpoint == s2.Endpoint || s1.VolumeDir == s2.VolumeDir || s1.Slot == s2.Slot {
+		t.Fatalf("expected distinct endpoints, volumes, and slots: s1=%+v s2=%+v", s1, s2)
+	}
+
+	// Close one session via CLI and verify a 4th open reuses its slot.
+	closeCmd := exec.Command(kottosBin, "close", s1.ID, "--state-dir", stateDir, "--json")
+	if out, err := closeCmd.CombinedOutput(); err != nil {
+		t.Fatalf("close %s failed: %v\n%s", s1.ID, err, out)
+	}
+
+	fourthCmd := exec.Command(
+		kottosBin, "open", profilePath,
+		"--state-dir", stateDir,
+		"--max-slots", "2",
+		"--owner", "cli-agent-4",
+		"--request-id", "req-proc-4",
+		"--json",
+	)
+	out, err := fourthCmd.Output()
+	if err != nil {
+		t.Fatalf("4th open failed: %v\n%s", err, out)
+	}
+	var fourth jsonEnvelope
+	if err := json.Unmarshal(out, &fourth); err != nil {
+		t.Fatalf("decode 4th open: %v\n%s", err, out)
+	}
+	if !fourth.OK || fourth.Session == nil || fourth.Session.Slot != s1.Slot {
+		t.Fatalf("expected 4th open to reuse slot %d, got %+v", s1.Slot, fourth)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command(kottosBin, "close", fourth.Session.ID, "--state-dir", stateDir).Run()
+	})
 }

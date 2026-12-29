@@ -39,6 +39,12 @@ type Policy struct {
 	ToolDirs []string `json:"tool_dirs,omitempty"`
 	// Resources are upper bounds. They also apply when a profile sets none.
 	Resources profile.Resources `json:"resources,omitzero"`
+	// MaxSlots limits concurrent active environments on this host.
+	MaxSlots int `json:"max_slots,omitempty"`
+	// DefaultTTLSeconds is the default session lifetime when neither CLI nor profile sets one.
+	DefaultTTLSeconds int `json:"default_ttl_seconds,omitempty"`
+	// MaxTTLSeconds caps the lifetime any session may request.
+	MaxTTLSeconds int `json:"max_ttl_seconds,omitempty"`
 
 	// SourcePath is the resolved path of the loaded file.
 	SourcePath string `json:"-"`
@@ -108,6 +114,15 @@ func (p *Policy) validate() error {
 	}
 	if err := profile.ValidateNetwork(p.Network); err != nil {
 		return err
+	}
+	if p.MaxSlots < 0 {
+		return errors.New("max_slots must be >= 0")
+	}
+	if p.DefaultTTLSeconds < 0 || p.MaxTTLSeconds < 0 {
+		return errors.New("ttl_seconds limits must be >= 0")
+	}
+	if p.DefaultTTLSeconds > 0 && p.MaxTTLSeconds > 0 && p.DefaultTTLSeconds > p.MaxTTLSeconds {
+		return fmt.Errorf("default_ttl_seconds (%d) exceeds max_ttl_seconds (%d)", p.DefaultTTLSeconds, p.MaxTTLSeconds)
 	}
 	return p.Resources.Validate()
 }

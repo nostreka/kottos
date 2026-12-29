@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
+	"time"
 
 	"github.com/nostreka/kottos/internal/profile"
 	"github.com/nostreka/kottos/internal/sandbox"
@@ -50,6 +52,9 @@ type parsedFlags struct {
 	StateDir  string
 	Overlay   string
 	Policy    string
+	Owner     string
+	TTL       string
+	MaxSlots  string
 	All       bool
 	Help      bool
 	Args      []string
@@ -113,7 +118,25 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 
 func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
 	if len(flags.Args) != 1 {
-		return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", errors.New("usage: kottos open <profile> [--overlay <path>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--json]"))
+		return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", errors.New("usage: kottos open <profile> [--overlay <path>] [--policy <file>] [--owner <name>] [--ttl <duration>] [--max-slots <n>] [--request-id <id>] [--state-dir <dir>] [--json]"))
+	}
+
+	var ttl time.Duration
+	if strings.TrimSpace(flags.TTL) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(flags.TTL))
+		if err != nil || d <= 0 {
+			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid --ttl %q: expected positive duration (e.g. 30m, 60s)", flags.TTL))
+		}
+		ttl = d
+	}
+
+	var maxSlots int
+	if strings.TrimSpace(flags.MaxSlots) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(flags.MaxSlots))
+		if err != nil || n <= 0 {
+			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid --max-slots %q: expected positive integer", flags.MaxSlots))
+		}
+		maxSlots = n
 	}
 
 	searchDirs := defaultProfileSearchDirs()
@@ -131,12 +154,16 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 	if err != nil {
 		return writeError(streams, flags.JSON, "open", reqID, "state_error", err)
 	}
+	defer mgr.CloseStore()
 
 	res, err := mgr.Open(ctx, session.OpenOptions{
 		Profile:   p,
 		Policy:    policy,
 		Overlay:   flags.Overlay,
 		RequestID: reqID,
+		Owner:     flags.Owner,
+		TTL:       ttl,
+		MaxSlots:  maxSlots,
 	})
 	if err != nil {
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
@@ -158,12 +185,27 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 	}
 	fmt.Fprintf(streams.Out, "session:    %s (%s)\n", res.Session.ID, statusNote)
 	fmt.Fprintf(streams.Out, "state:      %s\n", res.Session.State)
+	if res.Session.Slot > 0 {
+		fmt.Fprintf(streams.Out, "slot:       %d\n", res.Session.Slot)
+	}
+	if res.Session.Owner != "" {
+		fmt.Fprintf(streams.Out, "owner:      %s\n", res.Session.Owner)
+	}
 	fmt.Fprintf(streams.Out, "profile:    %s (v%d)\n", formatProfileRef(res.Session), res.Session.ProfileVersion)
 	if res.Session.Endpoint != "" {
 		fmt.Fprintf(streams.Out, "endpoint:   %s\n", res.Session.Endpoint)
 	}
+	if res.Session.Network != "" {
+		fmt.Fprintf(streams.Out, "network:    %s\n", res.Session.Network)
+	}
+	if res.Session.VolumeDir != "" {
+		fmt.Fprintf(streams.Out, "volume:     %s\n", res.Session.VolumeDir)
+	}
 	if res.Session.Overlay != "" {
 		fmt.Fprintf(streams.Out, "overlay:    %s\n", res.Session.Overlay)
+	}
+	if res.Session.ExpiresAt != nil {
+		fmt.Fprintf(streams.Out, "expires_at: %s\n", res.Session.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	fmt.Fprintf(streams.Out, "pid:        %d\n", res.Session.PID)
 	fmt.Fprintf(streams.Out, "log:        %s\n", res.Session.LogPath)
@@ -180,6 +222,7 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 	if err != nil {
 		return writeError(streams, flags.JSON, "status", reqID, "state_error", err)
 	}
+	defer mgr.CloseStore()
 
 	if len(flags.Args) == 1 {
 		sess, err := mgr.Get(flags.Args[0])
@@ -223,10 +266,14 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 	}
 
 	tw := tabwriter.NewWriter(streams.Out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SESSION\tSTATE\tPROFILE\tENDPOINT\tPID\tREQUEST_ID")
+	fmt.Fprintln(tw, "SESSION\tSLOT\tSTATE\tOWNER\tPROFILE\tENDPOINT\tPID\tREQUEST_ID")
 	for _, s := range sessions {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\n",
-			s.ID, s.State, formatProfileRef(s), s.Endpoint, s.PID, s.RequestID)
+		slotStr := "-"
+		if s.Slot > 0 {
+			slotStr = strconv.Itoa(s.Slot)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+			s.ID, slotStr, s.State, s.Owner, formatProfileRef(s), s.Endpoint, s.PID, s.RequestID)
 	}
 	_ = tw.Flush()
 	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
@@ -242,6 +289,7 @@ func runClose(flags parsedFlags, reqID string, streams IO) int {
 	if err != nil {
 		return writeError(streams, flags.JSON, "close", reqID, "state_error", err)
 	}
+	defer mgr.CloseStore()
 
 	res, err := mgr.Close(flags.Args[0], reqID)
 	if err != nil {
@@ -335,6 +383,27 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Policy = v
 				i = next
+			case "--owner":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Owner = v
+				i = next
+			case "--ttl":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.TTL = v
+				i = next
+			case "--max-slots":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.MaxSlots = v
+				i = next
 			default:
 				return cmd, flags, fmt.Errorf("unknown flag %q", name)
 			}
@@ -388,6 +457,10 @@ func errorCode(err error) string {
 		return "session_not_found"
 	case errors.Is(err, session.ErrRequestIDConflict):
 		return "request_id_conflict"
+	case errors.Is(err, session.ErrBusy):
+		return "busy"
+	case errors.Is(err, session.ErrInvalidOption):
+		return "invalid_arguments"
 	case errors.Is(err, session.ErrInvalidOverlay):
 		return "invalid_overlay"
 	case errors.Is(err, sandbox.ErrDenied):
@@ -443,12 +516,27 @@ func formatProfileRef(s session.Session) string {
 func printSessionDetail(w io.Writer, s session.Session, reqID string) {
 	fmt.Fprintf(w, "session:    %s\n", s.ID)
 	fmt.Fprintf(w, "state:      %s\n", s.State)
+	if s.Slot > 0 {
+		fmt.Fprintf(w, "slot:       %d\n", s.Slot)
+	}
+	if s.Owner != "" {
+		fmt.Fprintf(w, "owner:      %s\n", s.Owner)
+	}
 	fmt.Fprintf(w, "profile:    %s (v%d)\n", formatProfileRef(s), s.ProfileVersion)
 	if s.Endpoint != "" {
 		fmt.Fprintf(w, "endpoint:   %s\n", s.Endpoint)
 	}
+	if s.Network != "" {
+		fmt.Fprintf(w, "network:    %s\n", s.Network)
+	}
+	if s.VolumeDir != "" {
+		fmt.Fprintf(w, "volume:     %s\n", s.VolumeDir)
+	}
 	if s.Overlay != "" {
 		fmt.Fprintf(w, "overlay:    %s\n", s.Overlay)
+	}
+	if s.ExpiresAt != nil {
+		fmt.Fprintf(w, "expires_at: %s\n", s.ExpiresAt.UTC().Format(time.RFC3339))
 	}
 	fmt.Fprintf(w, "pid:        %d\n", s.PID)
 	fmt.Fprintf(w, "log:        %s\n", s.LogPath)
@@ -460,7 +548,7 @@ func printHelp(w io.Writer) {
 	fmt.Fprint(w, `Nostreka Kottos — A hundred hands for your agents.
 
 Usage:
-  kottos open <profile> [--overlay <path>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos open <profile> [--overlay <path>] [--policy <file>] [--owner <name>] [--ttl <duration>] [--max-slots <n>] [--request-id <id>] [--state-dir <dir>] [--json]
   kottos status [<session-id>] [--all] [--request-id <id>] [--state-dir <dir>] [--json]
   kottos close <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
   kottos version [--json]

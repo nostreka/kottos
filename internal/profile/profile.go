@@ -127,6 +127,7 @@ type Profile struct {
 	PortEnv     string            `json:"port_env,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Healthcheck *Healthcheck      `json:"healthcheck,omitempty"`
+	TTLSeconds  int               `json:"ttl_seconds,omitempty"`
 	Permissions Permissions       `json:"permissions,omitzero"`
 
 	// SourcePath is the resolved absolute path of the loaded profile file.
@@ -192,6 +193,9 @@ func (p *Profile) Validate() error {
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
 			return fmt.Errorf("%w: invalid environment variable %q", ErrInvalidProfile, k)
 		}
+	}
+	if p.TTLSeconds < 0 {
+		return fmt.Errorf("%w: ttl_seconds must be >= 0", ErrInvalidProfile)
 	}
 	if err := p.Permissions.validate(); err != nil {
 		return fmt.Errorf("%w: permissions: %v", ErrInvalidProfile, err)

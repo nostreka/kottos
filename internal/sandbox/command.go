@@ -64,6 +64,9 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 	if !plan.hostNetwork {
 		config.ForwardPort = listener.Addr().(*net.TCPAddr).Port
 	}
+	if plan.ttl > 0 {
+		config.TTLMilliseconds = plan.ttl.Milliseconds()
+	}
 	configJSON, err := json.Marshal(config)
 	if err != nil {
 		return nil, err
