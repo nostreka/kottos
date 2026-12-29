@@ -162,11 +162,15 @@ func (s *store) reserveSlotOnce(ctx context.Context, candidate Session, maxSlots
 	row := conn.QueryRowContext(ctx, "SELECT "+sessionColumns+" FROM sessions WHERE request_id = ?", candidate.RequestID)
 	existing, err := scanSession(row)
 	if err == nil {
-		if existing.State == StateRunning &&
-			existing.ProfileName == candidate.ProfileName &&
+		if existing.ProfileName == candidate.ProfileName &&
 			existing.ProfilePath == candidate.ProfilePath &&
 			existing.Overlay == candidate.Overlay {
-			return reserveResult{Session: existing, Reused: true}, nil
+			switch existing.State {
+			case StateRunning:
+				return reserveResult{Session: existing, Reused: true}, nil
+			case StateStarting:
+				return reserveResult{}, fmt.Errorf("%w: %s", ErrSessionStarting, existing.ID)
+			}
 		}
 		return reserveResult{}, fmt.Errorf("%w: request_id %q is already associated with session %s (state=%s)", ErrRequestIDConflict, candidate.RequestID, existing.ID, existing.State)
 	}
@@ -323,9 +327,12 @@ func (s *store) importLegacySessions(ctx context.Context, legacy []Session, isAl
 	})
 }
 
-func (s *store) saveSession(sess Session) error {
+// saveSession replaces the record of sess if its stored state is still from. It
+// reports false when another process has changed or removed the record.
+func (s *store) saveSession(sess Session, from State) (bool, error) {
 	ctx := context.Background()
-	return retryBusy(ctx, func() error {
+	saved := false
+	err := retryBusy(ctx, func() error {
 		conn, err := s.db.Conn(ctx)
 		if err != nil {
 			return fmt.Errorf("acquire db connection: %w", err)
@@ -342,6 +349,14 @@ func (s *store) saveSession(sess Session) error {
 			}
 		}()
 
+		var state string
+		err = conn.QueryRowContext(ctx, "SELECT state FROM sessions WHERE id = ?", sess.ID).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && State(state) != from) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check session state: %w", err)
+		}
 		if err := upsertSessionExec(ctx, conn, sess); err != nil {
 			return err
 		}
@@ -349,13 +364,16 @@ func (s *store) saveSession(sess Session) error {
 			return fmt.Errorf("commit save session: %w", err)
 		}
 		committed = true
+		saved = true
 		return nil
 	})
+	return saved, err
 }
 
-func (s *store) deleteSession(id string) error {
+// deleteStarting removes the record of a session that never finished starting.
+func (s *store) deleteStarting(id string) error {
 	return retryBusy(context.Background(), func() error {
-		_, err := s.db.Exec("DELETE FROM sessions WHERE id = ?", id)
+		_, err := s.db.Exec("DELETE FROM sessions WHERE id = ? AND state = ?", id, string(StateStarting))
 		return err
 	})
 }

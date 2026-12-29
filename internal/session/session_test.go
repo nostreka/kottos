@@ -302,8 +302,8 @@ func TestCloseAndReconcileDoNotSignalUnrelatedProcessGroup(t *testing.T) {
 		CreatedAt:         now,
 		UpdatedAt:         now,
 	}
-	if err := mgr.saveSession(reusedRunning); err != nil {
-		t.Fatalf("saveSession(running): %v", err)
+	if _, err := mgr.store.reserveSlot(context.Background(), reusedRunning, DefaultMaxSlots); err != nil {
+		t.Fatalf("reserveSlot(running): %v", err)
 	}
 
 	got, err := mgr.Get(reusedRunning.ID)
@@ -336,8 +336,8 @@ func TestCloseAndReconcileDoNotSignalUnrelatedProcessGroup(t *testing.T) {
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
-	if err := mgr.saveSession(reusedStopped); err != nil {
-		t.Fatalf("saveSession(stopped): %v", err)
+	if _, err := mgr.store.reserveSlot(context.Background(), reusedStopped, DefaultMaxSlots); err != nil {
+		t.Fatalf("reserveSlot(stopped): %v", err)
 	}
 	if _, err := mgr.Close(reusedStopped.ID, "req-close-reused-stop"); err != nil {
 		t.Fatalf("Close(reusedStopped): %v", err)

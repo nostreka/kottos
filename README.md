@@ -35,7 +35,7 @@ You can also open an example by profile name from the repository root:
 
 All commands (`open`, `status`, `close`, `version`) support:
 
-- `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; repeated `open` with the same active `request-id` reuses the running session)
+- `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; see [Retries and recovery](docs/profile-contract.md#retries-and-recovery))
 - `--json`: machine-readable JSON output for both success and error responses
 - `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), session logs, and per-session volumes
 - `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`)
