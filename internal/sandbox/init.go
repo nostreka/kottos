@@ -26,8 +26,8 @@ type initConfig struct {
 	Command []string `json:"command"`
 	// ForwardPort is the loopback port served through the inherited listener.
 	ForwardPort int `json:"forward_port,omitempty"`
-	// TTLMilliseconds terminates the environment after this duration when positive.
-	TTLMilliseconds int64 `json:"ttl_ms,omitempty"`
+	// DeadlineUnixNano terminates the environment at this UTC Unix nanosecond timestamp when positive.
+	DeadlineUnixNano int64 `json:"deadline_unix_nano,omitempty"`
 }
 
 // RunInit takes over when this process was started by Plan.Start inside an
@@ -84,8 +84,12 @@ func runInit() (int, error) {
 	}()
 
 	var ttlC <-chan time.Time
-	if config.TTLMilliseconds > 0 {
-		timer := time.NewTimer(time.Duration(config.TTLMilliseconds) * time.Millisecond)
+	if config.DeadlineUnixNano > 0 {
+		remaining := time.Until(time.Unix(0, config.DeadlineUnixNano))
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		timer := time.NewTimer(remaining)
 		defer timer.Stop()
 		ttlC = timer.C
 	}

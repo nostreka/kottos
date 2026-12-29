@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -46,6 +47,7 @@ var (
 	ErrInvalidOverlay    = errors.New("invalid overlay path")
 	ErrStartFailed       = errors.New("failed to start environment")
 	ErrBusy              = errors.New("all slots are busy")
+	ErrSessionStarting   = errors.New("session is still starting")
 	ErrInvalidOption     = errors.New("invalid option")
 )
 
@@ -124,11 +126,56 @@ func NewManager(stateDir string) (*Manager, error) {
 			return nil, fmt.Errorf("create state directory: %w", err)
 		}
 	}
-	st, err := openStore(filepath.Join(absDir, "kottos.db"))
+	realDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve state directory symlinks: %w", err)
+	}
+	st, err := openStore(filepath.Join(realDir, "kottos.db"))
 	if err != nil {
 		return nil, err
 	}
-	return &Manager{StateDir: absDir, store: st}, nil
+	mgr := &Manager{StateDir: realDir, store: st}
+	if err := mgr.importLegacySessions(); err != nil {
+		_ = st.close()
+		return nil, err
+	}
+	return mgr, nil
+}
+
+func (m *Manager) importLegacySessions() error {
+	sessionsDir := filepath.Join(m.StateDir, "sessions")
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read legacy sessions directory: %w", err)
+	}
+	var legacy []Session
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(sessionsDir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		var sess Session
+		if err := json.Unmarshal(data, &sess); err != nil || strings.TrimSpace(sess.ID) == "" {
+			continue
+		}
+		legacy = append(legacy, sess)
+	}
+	if len(legacy) == 0 {
+		return nil
+	}
+	sort.Slice(legacy, func(i, j int) bool {
+		if legacy[i].CreatedAt.Equal(legacy[j].CreatedAt) {
+			return legacy[i].ID < legacy[j].ID
+		}
+		return legacy[i].CreatedAt.Before(legacy[j].CreatedAt)
+	})
+	return m.store.importLegacySessions(context.Background(), legacy, isSessionGroupOwned)
 }
 
 // CloseStore closes the underlying SQLite database connection.
@@ -293,7 +340,6 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		releaseReservation()
 		return nil, err
 	}
-	plan.SetTTL(ttl)
 
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -308,6 +354,10 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		releaseReservation()
 		return nil, fmt.Errorf("%w: create log file: %v", ErrStartFailed, err)
 	}
+
+	// Use one expiration deadline for both the sandbox init timer and the persisted session record.
+	expiresAt = time.Now().UTC().Add(ttl)
+	plan.SetDeadline(expiresAt)
 
 	env := buildEnv(opts.Profile, port, overlayAbs, sessionID, volumeDir, slot, owner)
 	cmd, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
@@ -383,7 +433,6 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	}
 
 	readyAt := time.Now().UTC()
-	readyExpires := readyAt.Add(ttl)
 	sess := res.Session
 	sess.State = StateRunning
 	sess.PID = pid
@@ -392,7 +441,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	sess.ProcessStartTicks = startTicks
 	sess.Port = port
 	sess.Endpoint = endpoint
-	sess.ExpiresAt = &readyExpires
+	sess.ExpiresAt = &expiresAt
 	sess.UpdatedAt = readyAt
 
 	if err := m.saveSession(sess); err != nil {
@@ -456,8 +505,11 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 		}
 		return &CloseResult{Session: *sess, AlreadyClosed: true}, nil
 	}
+	if sess.State == StateStarting {
+		return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
+	}
 
-	if (sess.State == StateRunning || sess.State == StateStarting) && isSessionGroupOwned(*sess) {
+	if sess.State == StateRunning && isSessionGroupOwned(*sess) {
 		pgid := sess.PGID
 		if pgid <= 0 {
 			pgid = sess.PID
@@ -581,8 +633,8 @@ func resolveMaxSlots(requested int, policy *sandbox.Policy) (int, error) {
 }
 
 func resolveTTL(requested time.Duration, p *profile.Profile, policy *sandbox.Policy) (time.Duration, error) {
-	if requested < 0 {
-		return 0, fmt.Errorf("%w: ttl must be positive", ErrInvalidOption)
+	if requested < 0 || (requested > 0 && requested < time.Millisecond) {
+		return 0, fmt.Errorf("%w: ttl must be at least 1ms", ErrInvalidOption)
 	}
 	ttl := requested
 	if ttl == 0 && p != nil && p.TTLSeconds > 0 {

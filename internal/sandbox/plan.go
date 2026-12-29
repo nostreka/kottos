@@ -30,7 +30,7 @@ type Plan struct {
 	tools       []tool
 	hostNetwork bool
 	resources   profile.Resources
-	ttl         time.Duration
+	deadline    time.Time
 }
 
 type mount struct {
@@ -155,9 +155,9 @@ func (plan *Plan) Network() string {
 	return profile.NetworkLoopback
 }
 
-// SetTTL configures a hard lifetime limit enforced inside the sandbox init process.
-func (plan *Plan) SetTTL(ttl time.Duration) {
-	plan.ttl = ttl
+// SetDeadline configures a hard expiration timestamp enforced inside the sandbox init process.
+func (plan *Plan) SetDeadline(deadline time.Time) {
+	plan.deadline = deadline.UTC()
 }
 
 // AddVolume mounts a dedicated per-session writable volume directory into the sandbox.

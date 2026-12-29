@@ -124,8 +124,8 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 	var ttl time.Duration
 	if strings.TrimSpace(flags.TTL) != "" {
 		d, err := time.ParseDuration(strings.TrimSpace(flags.TTL))
-		if err != nil || d <= 0 {
-			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid --ttl %q: expected positive duration (e.g. 30m, 60s)", flags.TTL))
+		if err != nil || d < time.Millisecond {
+			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid --ttl %q: expected duration >= 1ms (e.g. 30m, 60s)", flags.TTL))
 		}
 		ttl = d
 	}
@@ -457,6 +457,8 @@ func errorCode(err error) string {
 		return "session_not_found"
 	case errors.Is(err, session.ErrRequestIDConflict):
 		return "request_id_conflict"
+	case errors.Is(err, session.ErrSessionStarting):
+		return "session_starting"
 	case errors.Is(err, session.ErrBusy):
 		return "busy"
 	case errors.Is(err, session.ErrInvalidOption):

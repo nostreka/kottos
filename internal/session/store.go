@@ -218,6 +218,111 @@ func (s *store) reserveSlotOnce(ctx context.Context, candidate Session, maxSlots
 	return reserveResult{Session: candidate}, nil
 }
 
+func (s *store) importLegacySessions(ctx context.Context, legacy []Session, isAlive func(Session) bool) error {
+	if len(legacy) == 0 {
+		return nil
+	}
+	return retryBusy(ctx, func() error {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return fmt.Errorf("acquire db connection: %w", err)
+		}
+		defer conn.Close()
+
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			return fmt.Errorf("begin legacy import: %w", err)
+		}
+		committed := false
+		defer func() {
+			if !committed {
+				_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+			}
+		}()
+
+		rows, err := conn.QueryContext(ctx, "SELECT slot FROM sessions WHERE slot IS NOT NULL")
+		if err != nil {
+			return fmt.Errorf("query occupied slots for legacy import: %w", err)
+		}
+		occupied := make(map[int]bool)
+		for rows.Next() {
+			var slot int
+			if err := rows.Scan(&slot); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan occupied slot for legacy import: %w", err)
+			}
+			occupied[slot] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate occupied slots for legacy import: %w", err)
+		}
+		_ = rows.Close()
+
+		now := time.Now().UTC()
+		for _, sess := range legacy {
+			if strings.TrimSpace(sess.ID) == "" {
+				continue
+			}
+			var exists int
+			err := conn.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id = ?", sess.ID).Scan(&exists)
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("check legacy session %s: %w", sess.ID, err)
+			}
+
+			if strings.TrimSpace(sess.RequestID) == "" {
+				sess.RequestID = "legacy_" + sess.ID
+			} else {
+				var reqExists int
+				if err := conn.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE request_id = ?", sess.RequestID).Scan(&reqExists); err == nil {
+					sess.RequestID = "legacy_" + sess.ID
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("check legacy request_id %s: %w", sess.RequestID, err)
+				}
+			}
+
+			if sess.Network == "" {
+				sess.Network = profile.NetworkLoopback
+			}
+			if sess.CreatedAt.IsZero() {
+				sess.CreatedAt = now
+			}
+			if sess.UpdatedAt.IsZero() {
+				sess.UpdatedAt = sess.CreatedAt
+			}
+
+			if sess.State == StateRunning {
+				if isAlive != nil && isAlive(sess) {
+					slot := 1
+					for occupied[slot] {
+						slot++
+					}
+					sess.Slot = slot
+					occupied[slot] = true
+				} else {
+					sess.State = StateStopped
+					sess.Slot = 0
+					sess.UpdatedAt = now
+				}
+			} else {
+				sess.Slot = 0
+			}
+
+			if err := upsertSessionExec(ctx, conn, sess); err != nil {
+				return fmt.Errorf("import legacy session %s: %w", sess.ID, err)
+			}
+		}
+
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return fmt.Errorf("commit legacy import: %w", err)
+		}
+		committed = true
+		return nil
+	})
+}
+
 func (s *store) saveSession(sess Session) error {
 	ctx := context.Background()
 	return retryBusy(ctx, func() error {

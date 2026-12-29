@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -396,5 +398,365 @@ func TestPolicySlotAndTTLLimits(t *testing.T) {
 	t.Cleanup(func() { _, _ = mgr.Close(res.Session.ID, "req-cleanup-policy") })
 	if res.Session.TTLSeconds != 45 {
 		t.Fatalf("expected policy default TTL 45s, got %d", res.Session.TTLSeconds)
+	}
+}
+
+func TestCloseDuringStartingRefusesWithoutReleasingResources(t *testing.T) {
+	binPath := buildExampleBinary(t)
+	stateDir := t.TempDir()
+	mgr, err := NewManager(stateDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.CloseStore() })
+
+	projectDir := filepath.Dir(binPath)
+	p := &profile.Profile{
+		Version:         profile.SupportedVersion,
+		Name:            "slow-start",
+		Command:         []string{"sh", "-c", fmt.Sprintf(`sleep 0.7; exec %q`, binPath)},
+		Permissions:     profile.Permissions{Tools: []string{"sleep"}},
+		Healthcheck:     &profile.Healthcheck{Path: "/healthz", TimeoutSeconds: 10},
+		SourcePath:      filepath.Join(projectDir, "slow-start.profile.json"),
+		ResolvedWorkdir: projectDir,
+	}
+
+	type openOutcome struct {
+		res *OpenResult
+		err error
+	}
+	done := make(chan openOutcome, 1)
+	go func() {
+		res, err := mgr.Open(context.Background(), OpenOptions{
+			Profile:   p,
+			RequestID: "req-slow-start",
+			MaxSlots:  1,
+			TTL:       2 * time.Minute,
+		})
+		done <- openOutcome{res: res, err: err}
+	}()
+
+	var starting Session
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		list, err := mgr.List(false)
+		if err == nil && len(list) == 1 && list[0].State == StateStarting {
+			starting = list[0]
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if starting.ID == "" {
+		t.Fatalf("did not observe session in %q state during slow healthcheck", StateStarting)
+	}
+
+	// Close during starting must be refused without deleting volume or releasing the slot.
+	if _, err := mgr.Close(starting.ID, "req-close-starting"); !errors.Is(err, ErrSessionStarting) {
+		t.Fatalf("expected ErrSessionStarting when closing starting session, got %v", err)
+	}
+	if _, err := os.Stat(starting.VolumeDir); err != nil {
+		t.Fatalf("expected starting session volume %s to remain intact, stat err=%v", starting.VolumeDir, err)
+	}
+	if _, err := mgr.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-while-starting-busy",
+		MaxSlots:  1,
+	}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ErrBusy while slot is held by starting session, got %v", err)
+	}
+
+	outcome := <-done
+	if outcome.err != nil {
+		t.Fatalf("Open failed after refused close: %v", outcome.err)
+	}
+	t.Cleanup(func() { _, _ = mgr.Close(outcome.res.Session.ID, "req-cleanup-slow-start") })
+
+	if outcome.res.Session.State != StateRunning {
+		t.Fatalf("expected StateRunning, got %q", outcome.res.Session.State)
+	}
+	resp, err := http.Get(outcome.res.Session.Endpoint + "/healthz")
+	if err != nil {
+		t.Fatalf("GET healthz after startup: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", resp.StatusCode)
+	}
+
+	// Now that startup finished, Close succeeds and cleans up.
+	closed, err := mgr.Close(outcome.res.Session.ID, "req-close-running")
+	if err != nil {
+		t.Fatalf("Close after startup: %v", err)
+	}
+	if closed.Session.State != StateClosed {
+		t.Fatalf("expected StateClosed, got %q", closed.Session.State)
+	}
+	assertNoSessionProcess(t, outcome.res.Session.ID)
+	if _, err := os.Stat(outcome.res.Session.VolumeDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected volume to be removed on close, stat err=%v", err)
+	}
+}
+
+func TestLegacyJSONSessionMigrationStatusOccupancyAndClose(t *testing.T) {
+	stateDir := t.TempDir()
+	sessionsDir := filepath.Join(stateDir, "sessions")
+	if err := os.MkdirAll(sessionsDir, 0o755); err != nil {
+		t.Fatalf("mkdir sessions: %v", err)
+	}
+
+	// Start a real detached process to represent a live session created by the base version.
+	liveID := "ses_legacy_live"
+	cmd := exec.Command("sleep", "30")
+	cmd.Env = append(os.Environ(), sessionEnv(liveID))
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start legacy process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	})
+	startTicks, _, ok := readProcStat(cmd.Process.Pid)
+	if !ok {
+		t.Fatalf("readProcStat for legacy process %d failed", cmd.Process.Pid)
+	}
+
+	now := time.Now().UTC().Add(-2 * time.Minute)
+	closedAt := now.Add(time.Minute)
+	liveRecord := map[string]any{
+		"id":                  liveID,
+		"state":               "running",
+		"profile_name":        "legacy-app",
+		"profile_version":     1,
+		"profile_path":        "/tmp/legacy/kottos.profile.json",
+		"request_id":          "req_legacy_live",
+		"pid":                 cmd.Process.Pid,
+		"pgid":                cmd.Process.Pid,
+		"boot_id":             readBootID(),
+		"process_start_ticks": startTicks,
+		"port":                41234,
+		"endpoint":            "http://127.0.0.1:41234",
+		"log_path":            filepath.Join(sessionsDir, liveID+".log"),
+		"created_at":          now.Format(time.RFC3339Nano),
+		"updated_at":          now.Format(time.RFC3339Nano),
+	}
+	closedRecord := map[string]any{
+		"id":              "ses_legacy_closed",
+		"state":           "closed",
+		"profile_name":    "legacy-app",
+		"profile_version": 1,
+		"profile_path":    "/tmp/legacy/kottos.profile.json",
+		"request_id":      "req_legacy_closed",
+		"pid":             999999,
+		"pgid":            999999,
+		"log_path":        filepath.Join(sessionsDir, "ses_legacy_closed.log"),
+		"created_at":      now.Add(-time.Minute).Format(time.RFC3339Nano),
+		"updated_at":      closedAt.Format(time.RFC3339Nano),
+		"closed_at":       closedAt.Format(time.RFC3339Nano),
+	}
+
+	for name, rec := range map[string]map[string]any{
+		liveID + ".json":         liveRecord,
+		"ses_legacy_closed.json": closedRecord,
+	} {
+		data, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(sessionsDir, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	mgr, err := NewManager(stateDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.CloseStore() })
+
+	got, err := mgr.Get(liveID)
+	if err != nil {
+		t.Fatalf("Get legacy live session: %v", err)
+	}
+	if got.State != StateRunning || got.PID != cmd.Process.Pid || got.Slot != 1 || got.ExpiresAt != nil {
+		t.Fatalf("unexpected migrated live session: %+v", got)
+	}
+
+	all, err := mgr.List(true)
+	if err != nil {
+		t.Fatalf("List(true): %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 migrated sessions, got %d", len(all))
+	}
+
+	// Live legacy session must count toward slot occupancy.
+	projectDir := t.TempDir()
+	p := &profile.Profile{
+		Version:         profile.SupportedVersion,
+		Name:            "new-app",
+		Command:         []string{"sleep", "30"},
+		SourcePath:      filepath.Join(projectDir, "kottos.profile.json"),
+		ResolvedWorkdir: projectDir,
+	}
+	if _, err := mgr.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-blocked-by-legacy",
+		MaxSlots:  1,
+	}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ErrBusy because legacy session holds slot 1, got %v", err)
+	}
+
+	// Closing the migrated live session stops the process and frees slot 1.
+	closedRes, err := mgr.Close(liveID, "req-close-legacy-live")
+	if err != nil {
+		t.Fatalf("Close legacy live session: %v", err)
+	}
+	if closedRes.Session.State != StateClosed || closedRes.Session.Slot != 0 {
+		t.Fatalf("expected closed migrated session with slot 0, got %+v", closedRes.Session)
+	}
+	_ = cmd.Wait()
+	assertNoSessionProcess(t, liveID)
+
+	// Reopening the manager must be idempotent and keep the session closed.
+	mgr2, err := NewManager(stateDir)
+	if err != nil {
+		t.Fatalf("NewManager (second open): %v", err)
+	}
+	t.Cleanup(func() { _ = mgr2.CloseStore() })
+
+	gotAfter, err := mgr2.Get(liveID)
+	if err != nil {
+		t.Fatalf("Get after reopen: %v", err)
+	}
+	if gotAfter.State != StateClosed {
+		t.Fatalf("expected migrated session to remain closed after reopen, got %q", gotAfter.State)
+	}
+
+	// Slot 1 is now available for a new open.
+	opened, err := mgr2.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-after-legacy-close",
+		MaxSlots:  1,
+	})
+	if err != nil {
+		t.Fatalf("Open after closing legacy session: %v", err)
+	}
+	t.Cleanup(func() { _, _ = mgr2.Close(opened.Session.ID, "req-cleanup-after-legacy") })
+	if opened.Session.Slot != 1 {
+		t.Fatalf("expected slot 1, got %d", opened.Session.Slot)
+	}
+}
+
+func TestDelayedHealthcheckUsesSingleTTLDeadlineAndRejectsSubMillisecondTTL(t *testing.T) {
+	binPath := buildExampleBinary(t)
+	stateDir := t.TempDir()
+	mgr, err := NewManager(stateDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.CloseStore() })
+
+	projectDir := filepath.Dir(binPath)
+	p := &profile.Profile{
+		Version:         profile.SupportedVersion,
+		Name:            "delayed-ttl",
+		Command:         []string{"sh", "-c", fmt.Sprintf(`sleep 0.7; exec %q`, binPath)},
+		Permissions:     profile.Permissions{Tools: []string{"sleep"}},
+		Healthcheck:     &profile.Healthcheck{Path: "/healthz", TimeoutSeconds: 10},
+		SourcePath:      filepath.Join(projectDir, "delayed-ttl.profile.json"),
+		ResolvedWorkdir: projectDir,
+	}
+
+	// Sub-millisecond positive TTL must be rejected rather than rounding to 0.
+	if _, err := mgr.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-subms-ttl",
+		TTL:       500 * time.Microsecond,
+	}); !errors.Is(err, ErrInvalidOption) {
+		t.Fatalf("expected ErrInvalidOption for sub-millisecond TTL, got %v", err)
+	}
+
+	ttl := 1600 * time.Millisecond
+	res, err := mgr.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-delayed-ttl",
+		MaxSlots:  1,
+		TTL:       ttl,
+	})
+	if err != nil {
+		t.Fatalf("Open delayed-ttl: %v", err)
+	}
+	t.Cleanup(func() { _, _ = mgr.Close(res.Session.ID, "req-cleanup-delayed-ttl") })
+
+	if res.Session.ExpiresAt == nil {
+		t.Fatalf("expected ExpiresAt to be set")
+	}
+	remaining := time.Until(*res.Session.ExpiresAt)
+	if remaining >= ttl-300*time.Millisecond {
+		t.Fatalf("expected ExpiresAt to reflect startup wait (~700ms elapsed of %s), remaining=%s", ttl, remaining)
+	}
+
+	// Wait until just past the shared deadline; status must record expired (not stopped).
+	time.Sleep(remaining + 350*time.Millisecond)
+
+	got, err := mgr.Get(res.Session.ID)
+	if err != nil {
+		t.Fatalf("Get after delayed TTL expiry: %v", err)
+	}
+	if got.State != StateExpired {
+		t.Fatalf("expected state %q after shared TTL deadline, got %q", StateExpired, got.State)
+	}
+	assertNoSessionProcess(t, res.Session.ID)
+}
+
+func TestSymlinkStateDirWritesToKottosVolume(t *testing.T) {
+	realStateDir := t.TempDir()
+	linkParent := t.TempDir()
+	symlinkStateDir := filepath.Join(linkParent, "state-link")
+	if err := os.Symlink(realStateDir, symlinkStateDir); err != nil {
+		t.Fatalf("symlink stateDir: %v", err)
+	}
+
+	mgr, err := NewManager(symlinkStateDir)
+	if err != nil {
+		t.Fatalf("NewManager(symlink): %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.CloseStore() })
+
+	wantReal, err := filepath.EvalSymlinks(realStateDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	if mgr.StateDir != wantReal {
+		t.Fatalf("expected resolved StateDir %q, got %q", wantReal, mgr.StateDir)
+	}
+
+	projectDir := t.TempDir()
+	p := &profile.Profile{
+		Version:         profile.SupportedVersion,
+		Name:            "symlink-volume",
+		Command:         []string{"sh", "-c", `printf 'ok-symlink' > "$KOTTOS_VOLUME/probe.txt"; exec sleep 30`},
+		Permissions:     profile.Permissions{Tools: []string{"sleep"}},
+		SourcePath:      filepath.Join(projectDir, "kottos.profile.json"),
+		ResolvedWorkdir: projectDir,
+	}
+
+	res, err := mgr.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-symlink-vol",
+		MaxSlots:  1,
+	})
+	if err != nil {
+		t.Fatalf("Open with symlink state-dir: %v", err)
+	}
+	t.Cleanup(func() { _, _ = mgr.Close(res.Session.ID, "req-cleanup-symlink-vol") })
+
+	data, err := os.ReadFile(filepath.Join(res.Session.VolumeDir, "probe.txt"))
+	if err != nil {
+		t.Fatalf("read probe.txt from %s: %v", res.Session.VolumeDir, err)
+	}
+	if string(data) != "ok-symlink" {
+		t.Fatalf("unexpected probe.txt content: got %q, want %q", string(data), "ok-symlink")
 	}
 }
