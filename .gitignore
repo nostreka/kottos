@@ -1,0 +1,7 @@
+.ntsk.local.toml
+/.env
+/bin/
+/dist/
+/kottos
+/kottos.exe
+/coverage.out

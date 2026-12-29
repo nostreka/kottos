@@ -1,0 +1,30 @@
+# Contributing to Nostreka Kottos
+
+Use English for code, documentation and pull requests. Start a branch from
+`main` and open a pull request describing the user-visible result, how to
+reproduce it and what you tested. Wait for review and successful checks
+before merging.
+
+Keep the CLI, API, worker and example profiles usable outside any particular
+installation. Use public fixtures and synthetic data. Keep site configuration,
+internal addresses and credentials out of examples, logs and test artifacts.
+
+## Go checks
+
+Once the Go module is in place, run these checks from the repository root
+with the Go version specified in `go.mod`.
+
+```sh
+go test ./...
+go vet ./...
+go build ./...
+```
+
+For changes to the environment lifecycle, exercise cancellation, cleanup
+and failure as well as successful runs. Verify that closing one environment
+leaves other sessions intact.
+
+## Releases
+
+Kottos will use semantic versioning and GitHub Releases. Merging a pull
+request does not publish a release.
