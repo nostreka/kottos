@@ -515,7 +515,8 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 			return nil, err
 		}
 
-		switch sess.State {
+		from := sess.State
+		switch from {
 		case StateClosed, StateExpired:
 			m.removeVolume(sess.ID)
 			return &CloseResult{Session: sess, AlreadyClosed: true}, nil
@@ -523,13 +524,17 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 			if !abandoned {
 				return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
 			}
-			terminateSessionGroups(sess.ID)
+			m.terminateAbandoned(sess)
+			_ = os.Remove(m.logPath(sess.ID))
+			// The request never got its environment, so it may be repeated.
+			sess.RequestID = "released_" + sess.ID
+			sess.LogPath = ""
+			sess.PID, sess.BootID, sess.ProcessStartTicks = 0, "", 0
 		case StateRunning:
 			terminateSession(sess, 3*time.Second)
 		}
 		m.removeVolume(sess.ID)
 
-		from := sess.State
 		now := time.Now().UTC()
 		sess.State = StateClosed
 		sess.Slot = 0
@@ -591,7 +596,7 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 		return s, err
 	}
 	if abandoned {
-		terminateSessionGroups(s.ID)
+		m.terminateAbandoned(s)
 		if err := m.discardStart(s.ID); err != nil {
 			return s, fmt.Errorf("discard abandoned session %s: %w", s.ID, err)
 		}
@@ -957,33 +962,45 @@ func terminateSession(sess Session, grace time.Duration) {
 	terminateProcessGroup(pgid, grace)
 }
 
-// terminateSessionGroups stops the environment of an abandoned start, whose
-// process was never recorded. Plan.Start gives it an OS session of its own and
-// tags the leader with the session ID. A process that merely carries the same
-// variable runs under a leader without it, and its group is left alone.
-func terminateSessionGroups(sessionID string) {
+// terminateAbandoned stops the environment of an abandoned start, whose process
+// was never recorded. Plan.Start gives it an OS session of its own, tags it with
+// the session ID and connects its output to the log. Anyone can set the variable,
+// so only the open log proves that a process belongs to the environment.
+func (m *Manager) terminateAbandoned(sess Session) {
+	if sess.BootID != "" && sess.BootID != readBootID() {
+		return // Nothing survives a restart.
+	}
+	log, err := os.Stat(m.logPath(sess.ID))
+	if err != nil {
+		return // The log is created before the environment starts.
+	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return
 	}
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
-		if err != nil || !procHasEnv(pid, sessionEnv(sessionID)) {
+		if err != nil || !procHasEnv(pid, sessionEnv(sess.ID)) || !procWritesTo(pid, log) {
 			continue
 		}
 		fields := procStatFields(pid)
 		if len(fields) < 4 || fields[2] != fields[3] {
 			continue
 		}
-		pgid, err := strconv.Atoi(fields[2])
-		if err != nil {
-			continue
+		if pgid, err := strconv.Atoi(fields[2]); err == nil {
+			terminateProcessGroup(pgid, 2*time.Second)
 		}
-		if _, _, leaderAlive := readProcStat(pgid); leaderAlive && !procHasEnv(pgid, sessionEnv(sessionID)) {
-			continue
-		}
-		terminateProcessGroup(pgid, 2*time.Second)
 	}
+}
+
+// procWritesTo reports whether stdout or stderr of a process is the given file.
+func procWritesTo(pid int, file fs.FileInfo) bool {
+	for _, fd := range []int{1, 2} {
+		if info, err := os.Stat(fmt.Sprintf("/proc/%d/fd/%d", pid, fd)); err == nil && os.SameFile(info, file) {
+			return true
+		}
+	}
+	return false
 }
 
 func terminateProcessGroup(pgid int, grace time.Duration) {

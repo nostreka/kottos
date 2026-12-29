@@ -128,8 +128,8 @@ Pass your own `--request-id` to `open` to be able to repeat it safely, for examp
 
 - still starting: waits for it and returns the same session with `"reused": true`,
 - running: returns the same session with `"reused": true`,
-- failed, timed out, canceled or killed while starting: starts again with a new session ID,
-- closed, expired or stopped after it had started: fails with `request_id_conflict`. Use a new identifier for a new environment.
+- failed, timed out, canceled or killed while starting: starts again with a new session ID, also when you closed the interrupted session,
+- closed, expired or stopped after it had been running: fails with `request_id_conflict`. Use a new identifier for a new environment.
 
 An `open` that fails or is interrupted removes its processes, volume, log and slot. If `kottos` itself is killed or the machine restarts during `open`, the next `open`, `status` or `close` on the same state directory does this. After a restart, sessions that were running become `stopped`, and their volumes and slots are released.
 

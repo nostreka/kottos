@@ -3,10 +3,12 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -110,7 +112,24 @@ func TestClosePartialStartTwice(t *testing.T) {
 			t.Fatalf("Close #%d: got %+v, %v", i+1, closed, err)
 		}
 	}
-	assertGone(t, partial.VolumeDir)
+	assertGone(t, partial.VolumeDir, partial.LogPath)
+
+	// The request never got an environment, so closing the partial start does
+	// not use it up. Once it has got one, it does.
+	opts := OpenOptions{Profile: p.profile, RequestID: "req-partial", MaxSlots: 1}
+	res, err := p.mgr.Open(context.Background(), opts)
+	if err != nil || res.Reused || res.Session.ID == partial.ID {
+		t.Fatalf("expected a new session, got %+v, %v", res, err)
+	}
+	if _, err := p.mgr.Close(res.Session.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.mgr.Open(context.Background(), opts); !errors.Is(err, ErrRequestIDConflict) {
+		t.Fatalf("expected ErrRequestIDConflict, got %v", err)
+	}
+	if closed, err := p.mgr.Close(partial.ID, ""); err != nil || !closed.AlreadyClosed {
+		t.Fatalf("expected the partial start to stay closed, got %+v, %v", closed, err)
+	}
 }
 
 // An opener exits right after a successful start. A command that read the
@@ -209,22 +228,33 @@ func TestCloseRemovesVolumeWithReadOnlyDirectories(t *testing.T) {
 }
 
 func TestAbandonedStartSparesProcessThatOnlyCarriesTheVariable(t *testing.T) {
-	p := newProject(t, "")
-	partial := abandonStart(t, p.mgr, p.profile, "req-foreign")
+	for name, bootID := range map[string]string{"after a restart": "earlier-boot", "same boot": readBootID()} {
+		for _, detached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, detached=%v", name, detached), func(t *testing.T) {
+				p := newProject(t, "")
+				partial := abandonStart(t, p.mgr, p.profile, "req-foreign")
+				partial.BootID, partial.ProcessStartTicks = bootID, 1
+				if saved, err := p.mgr.store.saveSession(partial, StateStarting); err != nil || !saved {
+					t.Fatalf("saveSession: %v, %v", saved, err)
+				}
 
-	foreign := exec.Command("sleep", "30")
-	foreign.Env = []string{sessionEnv(partial.ID)}
-	if err := foreign.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = foreign.Process.Kill()
-		_ = foreign.Wait()
-	}()
-	if _, err := p.mgr.Get(partial.ID); !errors.Is(err, ErrSessionNotFound) {
-		t.Fatalf("expected ErrSessionNotFound, got %v", err)
-	}
-	if _, _, ok := readProcStat(foreign.Process.Pid); !ok {
-		t.Fatal("a process outside the environment was stopped")
+				foreign := exec.Command("sleep", "30")
+				foreign.Env = []string{sessionEnv(partial.ID)}
+				foreign.SysProcAttr = &syscall.SysProcAttr{Setsid: detached}
+				if err := foreign.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					_ = foreign.Process.Kill()
+					_ = foreign.Wait()
+				}()
+				if _, err := p.mgr.Get(partial.ID); !errors.Is(err, ErrSessionNotFound) {
+					t.Fatalf("expected ErrSessionNotFound, got %v", err)
+				}
+				if _, _, ok := readProcStat(foreign.Process.Pid); !ok {
+					t.Fatal("a process outside the environment was stopped")
+				}
+			})
+		}
 	}
 }
