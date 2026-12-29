@@ -252,3 +252,164 @@ func TestStatusReconcilesExternallyStoppedProcess(t *testing.T) {
 		t.Fatalf("expected reconciled state %q, got %q", StateStopped, got.State)
 	}
 }
+
+func TestCloseAndReconcileDoNotSignalUnrelatedProcessGroup(t *testing.T) {
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Start an unrelated process in its own process group.
+	unrelated := exec.Command("sleep", "30")
+	unrelated.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := unrelated.Start(); err != nil {
+		t.Fatalf("start unrelated process: %v", err)
+	}
+	unrelatedDone := make(chan error, 1)
+	go func() { unrelatedDone <- unrelated.Wait() }()
+	t.Cleanup(func() {
+		terminateProcessGroup(unrelated.Process.Pid, 1*time.Second)
+		select {
+		case <-unrelatedDone:
+		case <-time.After(1 * time.Second):
+		}
+	})
+
+	unrelatedPID := unrelated.Process.Pid
+	now := time.Now().UTC()
+
+	// Case 1: Session record still claims "running" but points at a reused PID/PGID.
+	reusedRunning := Session{
+		ID:                "ses_reused_run",
+		State:             StateRunning,
+		ProfileName:       "hello-app",
+		ProfileVersion:    profile.SupportedVersion,
+		ProfilePath:       "/tmp/fake.profile.json",
+		RequestID:         "req-reused-run",
+		PID:               unrelatedPID,
+		PGID:              unrelatedPID,
+		BootID:            readBootID(),
+		ProcessStartTicks: 1, // does not match unrelated process
+		LogPath:           filepath.Join(mgr.StateDir, "sessions", "ses_reused_run.log"),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := mgr.saveSession(reusedRunning); err != nil {
+		t.Fatalf("saveSession(running): %v", err)
+	}
+
+	got, err := mgr.Get(reusedRunning.ID)
+	if err != nil {
+		t.Fatalf("Get(reusedRunning): %v", err)
+	}
+	if got.State != StateStopped {
+		t.Fatalf("expected reconciled state %q for reused PID/PGID, got %q", StateStopped, got.State)
+	}
+
+	res, err := mgr.Close(reusedRunning.ID, "req-close-reused-run")
+	if err != nil {
+		t.Fatalf("Close(reusedRunning): %v", err)
+	}
+	if res.Session.State != StateClosed {
+		t.Fatalf("expected closed state, got %q", res.Session.State)
+	}
+
+	// Case 2: Session record already marked "stopped" pointing at the unrelated process group.
+	reusedStopped := Session{
+		ID:             "ses_reused_stop",
+		State:          StateStopped,
+		ProfileName:    "hello-app",
+		ProfileVersion: profile.SupportedVersion,
+		ProfilePath:    "/tmp/fake.profile.json",
+		RequestID:      "req-reused-stop",
+		PID:            unrelatedPID,
+		PGID:           unrelatedPID,
+		LogPath:        filepath.Join(mgr.StateDir, "sessions", "ses_reused_stop.log"),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if err := mgr.saveSession(reusedStopped); err != nil {
+		t.Fatalf("saveSession(stopped): %v", err)
+	}
+	if _, err := mgr.Close(reusedStopped.ID, "req-close-reused-stop"); err != nil {
+		t.Fatalf("Close(reusedStopped): %v", err)
+	}
+
+	// The unrelated process group must still be alive.
+	if !isProcessGroupAlive(unrelatedPID) {
+		t.Fatalf("unrelated process group %d was killed by Close", unrelatedPID)
+	}
+}
+
+func TestCloseTerminatesSurvivingChildAfterLeaderExits(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	childPIDFile := filepath.Join(dir, "child.pid")
+	p := &profile.Profile{
+		Version:         profile.SupportedVersion,
+		Name:            "leader-exits",
+		Command:         []string{"sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $! > " + childPIDFile + "; sleep 0.3"},
+		SourcePath:      filepath.Join(dir, "leader-exits.profile.json"),
+		ResolvedWorkdir: dir,
+	}
+
+	res, err := mgr.Open(context.Background(), OpenOptions{
+		Profile:   p,
+		RequestID: "req-leader-exits",
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _, _ = mgr.Close(res.Session.ID, "req-cleanup") })
+
+	// Wait for the child PID file and for the leader shell to exit.
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(childPIDFile); err == nil {
+			if parsed, err := ParsePort(string(data)); err == nil && parsed > 0 {
+				childPID = parsed
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatalf("child PID file was not written")
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, ok := readProcStat(res.Session.PID); !ok {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Leader exited, but child still runs in the session's process group with KOTTOS_SESSION_ID.
+	got, err := mgr.Get(res.Session.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != StateRunning {
+		t.Fatalf("expected session to remain running while child runs, got %q", got.State)
+	}
+
+	if _, err := mgr.Close(res.Session.ID, "req-close-leader-exits"); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Child must be terminated.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, ok := readProcStat(childPID); !ok {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("surviving child process %d was not terminated by Close", childPID)
+}

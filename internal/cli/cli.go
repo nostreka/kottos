@@ -32,15 +32,15 @@ type jsonError struct {
 }
 
 type jsonEnvelope struct {
-	OK            bool              `json:"ok"`
-	RequestID     string            `json:"request_id,omitempty"`
-	Command       string            `json:"command,omitempty"`
-	Version       string            `json:"version,omitempty"`
-	Reused        bool              `json:"reused,omitempty"`
-	AlreadyClosed bool              `json:"already_closed,omitempty"`
-	Session       *session.Session  `json:"session,omitempty"`
-	Sessions      []session.Session `json:"sessions,omitempty"`
-	Error         *jsonError        `json:"error,omitempty"`
+	OK            bool               `json:"ok"`
+	RequestID     string             `json:"request_id,omitempty"`
+	Command       string             `json:"command,omitempty"`
+	Version       string             `json:"version,omitempty"`
+	Reused        bool               `json:"reused,omitempty"`
+	AlreadyClosed bool               `json:"already_closed,omitempty"`
+	Session       *session.Session   `json:"session,omitempty"`
+	Sessions      *[]session.Session `json:"sessions,omitempty"`
+	Error         *jsonError         `json:"error,omitempty"`
 }
 
 type parsedFlags struct {
@@ -55,7 +55,7 @@ type parsedFlags struct {
 
 // Run executes the kottos CLI with OS signal handling and returns the process exit code.
 func Run(args []string, streams IO) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	return RunContext(ctx, args, streams)
 }
@@ -179,12 +179,13 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 			return writeError(streams, flags.JSON, "status", reqID, errorCode(err), err)
 		}
 		if flags.JSON {
+			list := []session.Session{*sess}
 			return writeJSON(streams.Out, jsonEnvelope{
 				OK:        true,
 				RequestID: reqID,
 				Command:   "status",
 				Session:   sess,
-				Sessions:  []session.Session{*sess},
+				Sessions:  &list,
 			})
 		}
 		printSessionDetail(streams.Out, *sess, reqID)
@@ -197,11 +198,14 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 	}
 
 	if flags.JSON {
+		if sessions == nil {
+			sessions = []session.Session{}
+		}
 		return writeJSON(streams.Out, jsonEnvelope{
 			OK:        true,
 			RequestID: reqID,
 			Command:   "status",
-			Sessions:  sessions,
+			Sessions:  &sessions,
 		})
 	}
 

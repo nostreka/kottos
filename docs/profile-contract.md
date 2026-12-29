@@ -50,7 +50,7 @@ Kottos passes the following environment variables to the started process:
 
 All commands (`open`, `status`, `close`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
 
-Success envelope:
+Success envelope for single-session commands (`open`, `close`):
 
 ```json
 {
@@ -64,6 +64,17 @@ Success envelope:
     "profile_version": 1,
     "endpoint": "http://127.0.0.1:43210"
   }
+}
+```
+
+Success envelope for `status --json` (always includes `"sessions"`, returning `[]` when no sessions match; querying a specific `<session-id>` also populates `"session"`):
+
+```json
+{
+  "ok": true,
+  "request_id": "req_...",
+  "command": "status",
+  "sessions": []
 }
 ```
 

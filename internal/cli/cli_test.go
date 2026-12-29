@@ -5,9 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func runCLI(args ...string) (int, string, string) {
@@ -101,5 +105,125 @@ func TestCLIRejectsUnsupportedProfileVersion(t *testing.T) {
 	}
 	if errResp.OK || errResp.RequestID != "req-bad-json" || errResp.Error == nil || errResp.Error.Code != "unsupported_profile_version" {
 		t.Fatalf("unexpected error response: %+v", errResp)
+	}
+}
+
+func TestCLIStatusEmptySessionsJSON(t *testing.T) {
+	stateDir := t.TempDir()
+
+	code, stdout, stderr := runCLI("status", "--state-dir", stateDir, "--request-id", "req-empty-status", "--json")
+	if code != 0 {
+		t.Fatalf("status failed (code=%d): %s", code, stderr)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("decode status JSON: %v\n%s", err, stdout)
+	}
+	sessionsVal, exists := raw["sessions"]
+	if !exists {
+		t.Fatalf("expected \"sessions\" field in empty status --json output:\n%s", stdout)
+	}
+	sessionsSlice, ok := sessionsVal.([]any)
+	if !ok || len(sessionsSlice) != 0 {
+		t.Fatalf("expected \"sessions\" to be empty JSON array [], got %T (%v)", sessionsVal, sessionsVal)
+	}
+
+	// Non-status commands must not emit "sessions".
+	code, versionOut, _ := runCLI("version", "--json")
+	if code != 0 {
+		t.Fatalf("version failed (code=%d)", code)
+	}
+	var versionRaw map[string]any
+	if err := json.Unmarshal([]byte(versionOut), &versionRaw); err != nil {
+		t.Fatalf("decode version JSON: %v", err)
+	}
+	if _, hasSessions := versionRaw["sessions"]; hasSessions {
+		t.Fatalf("unexpected \"sessions\" field in version --json output:\n%s", versionOut)
+	}
+}
+
+func TestCLISIGHUPDuringOpenCleansUp(t *testing.T) {
+	tmp := t.TempDir()
+	kottosBin := filepath.Join(tmp, "kottos")
+	build := exec.Command("go", "build", "-o", kottosBin, "../../cmd/kottos")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build kottos: %v\n%s", err, out)
+	}
+
+	childPIDFile := filepath.Join(tmp, "child.pid")
+	profilePath := filepath.Join(tmp, "hang.profile.json")
+	profileJSON := `{
+  "version": 1,
+  "name": "hang-app",
+  "command": ["sh", "-c", "echo $$ > ` + childPIDFile + `; exec sleep 30"],
+  "healthcheck": {"path": "/healthz", "timeout_seconds": 30}
+}`
+	if err := os.WriteFile(profilePath, []byte(profileJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stateDir := filepath.Join(tmp, "state")
+	cmd := exec.Command(kottosBin, "open", profilePath, "--state-dir", stateDir, "--request-id", "req-hup", "--json")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start kottos open: %v", err)
+	}
+
+	// Wait until the child process has started and written its PID.
+	var childPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(childPIDFile); err == nil {
+			if parsed, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && parsed > 0 {
+				childPID = parsed
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if childPID == 0 {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("child process did not start before timeout; output:\n%s", out.String())
+	}
+
+	// Send SIGHUP to kottos while it is waiting for the healthcheck.
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatalf("send SIGHUP: %v", err)
+	}
+
+	waitErr := cmd.Wait()
+	if waitErr == nil {
+		t.Fatalf("expected non-zero exit after SIGHUP; output:\n%s", out.String())
+	}
+
+	// Verify the child process was cleaned up (no orphan).
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		err := syscall.Kill(childPID, 0)
+		if err != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err := syscall.Kill(childPID, 0); err == nil {
+		_ = syscall.Kill(-childPID, syscall.SIGKILL)
+		t.Fatalf("child process %d survived SIGHUP during open", childPID)
+	}
+
+	// Verify no ghost session was left behind.
+	code, statusOut, statusErr := runCLI("status", "--state-dir", stateDir, "--json")
+	if code != 0 {
+		t.Fatalf("status failed (code=%d): %s", code, statusErr)
+	}
+	var statusResp jsonEnvelope
+	if err := json.Unmarshal([]byte(statusOut), &statusResp); err != nil {
+		t.Fatalf("decode status JSON: %v\n%s", err, statusOut)
+	}
+	if statusResp.Sessions == nil || len(*statusResp.Sessions) != 0 {
+		t.Fatalf("expected 0 sessions after SIGHUP cleanup, got: %s", statusOut)
 	}
 }

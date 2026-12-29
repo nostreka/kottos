@@ -39,23 +39,25 @@ var (
 
 // Session is the persisted record for a local Kottos environment instance.
 type Session struct {
-	ID             string     `json:"id"`
-	State          State      `json:"state"`
-	ProfileName    string     `json:"profile_name"`
-	ProfileVersion int        `json:"profile_version"`
-	ProfileChannel string     `json:"profile_channel,omitempty"`
-	ProfilePath    string     `json:"profile_path"`
-	Overlay        string     `json:"overlay,omitempty"`
-	RequestID      string     `json:"request_id"`
-	CloseRequestID string     `json:"close_request_id,omitempty"`
-	PID            int        `json:"pid"`
-	PGID           int        `json:"pgid"`
-	Port           int        `json:"port,omitempty"`
-	Endpoint       string     `json:"endpoint,omitempty"`
-	LogPath        string     `json:"log_path"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	ClosedAt       *time.Time `json:"closed_at,omitempty"`
+	ID                string     `json:"id"`
+	State             State      `json:"state"`
+	ProfileName       string     `json:"profile_name"`
+	ProfileVersion    int        `json:"profile_version"`
+	ProfileChannel    string     `json:"profile_channel,omitempty"`
+	ProfilePath       string     `json:"profile_path"`
+	Overlay           string     `json:"overlay,omitempty"`
+	RequestID         string     `json:"request_id"`
+	CloseRequestID    string     `json:"close_request_id,omitempty"`
+	PID               int        `json:"pid"`
+	PGID              int        `json:"pgid"`
+	BootID            string     `json:"boot_id,omitempty"`
+	ProcessStartTicks uint64     `json:"process_start_ticks,omitempty"`
+	Port              int        `json:"port,omitempty"`
+	Endpoint          string     `json:"endpoint,omitempty"`
+	LogPath           string     `json:"log_path"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+	ClosedAt          *time.Time `json:"closed_at,omitempty"`
 }
 
 // OpenOptions configures Manager.Open.
@@ -201,6 +203,8 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 
 	pid := cmd.Process.Pid
 	pgid := pid
+	bootID := readBootID()
+	startTicks, _, _ := readProcStat(pid)
 	waitDone := make(chan error, 1)
 	go func() {
 		waitDone <- cmd.Wait()
@@ -255,21 +259,23 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 
 	now := time.Now().UTC()
 	sess := Session{
-		ID:             sessionID,
-		State:          StateRunning,
-		ProfileName:    opts.Profile.Name,
-		ProfileVersion: opts.Profile.Version,
-		ProfileChannel: opts.Profile.Channel,
-		ProfilePath:    opts.Profile.SourcePath,
-		Overlay:        overlayAbs,
-		RequestID:      reqID,
-		PID:            pid,
-		PGID:           pgid,
-		Port:           port,
-		Endpoint:       endpoint,
-		LogPath:        logPath,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:                sessionID,
+		State:             StateRunning,
+		ProfileName:       opts.Profile.Name,
+		ProfileVersion:    opts.Profile.Version,
+		ProfileChannel:    opts.Profile.Channel,
+		ProfilePath:       opts.Profile.SourcePath,
+		Overlay:           overlayAbs,
+		RequestID:         reqID,
+		PID:               pid,
+		PGID:              pgid,
+		BootID:            bootID,
+		ProcessStartTicks: startTicks,
+		Port:              port,
+		Endpoint:          endpoint,
+		LogPath:           logPath,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 
 	if err := m.saveSession(sess); err != nil {
@@ -343,11 +349,11 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 		return &CloseResult{Session: *sess, AlreadyClosed: true}, nil
 	}
 
-	pgid := sess.PGID
-	if pgid <= 0 {
-		pgid = sess.PID
-	}
-	if pgid > 0 && isProcessGroupAlive(pgid) {
+	if sess.State == StateRunning && isSessionGroupOwned(*sess) {
+		pgid := sess.PGID
+		if pgid <= 0 {
+			pgid = sess.PID
+		}
 		terminateProcessGroup(pgid, 3*time.Second)
 	}
 
@@ -369,11 +375,7 @@ func (m *Manager) reconcile(s Session) (Session, bool) {
 	if s.State != StateRunning {
 		return s, false
 	}
-	pgid := s.PGID
-	if pgid <= 0 {
-		pgid = s.PID
-	}
-	if pgid <= 0 || !isProcessGroupAlive(pgid) {
+	if !isSessionGroupOwned(s) {
 		s.State = StateStopped
 		s.UpdatedAt = time.Now().UTC()
 		return s, true
@@ -519,6 +521,118 @@ func isProcessGroupAlive(pgid int) bool {
 	}
 	err := syscall.Kill(-pgid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func isSessionGroupOwned(sess Session) bool {
+	pgid := sess.PGID
+	if pgid <= 0 {
+		pgid = sess.PID
+	}
+	if pgid <= 0 || !isProcessGroupAlive(pgid) {
+		return false
+	}
+
+	if sess.BootID != "" {
+		if currentBootID := readBootID(); currentBootID != "" && currentBootID != sess.BootID {
+			return false
+		}
+	}
+
+	// On systems with /proc (Linux), verify process identity before treating the
+	// group as belonging to this Kottos session.
+	if _, err := os.Stat("/proc"); err == nil {
+		if sess.PID > 0 && sess.ProcessStartTicks > 0 {
+			if ticks, pgrp, ok := readProcStat(sess.PID); ok && ticks == sess.ProcessStartTicks && pgrp == pgid {
+				return true
+			}
+		}
+		// The leader may have exited while child processes still run in the same
+		// process group. Recognize any live member tagged with KOTTOS_SESSION_ID.
+		return hasSessionGroupMember(pgid, sess.ID)
+	}
+
+	return true
+}
+
+func readBootID() string {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// readProcStat returns (starttimeTicks, pgrp, ok) for a non-zombie process in /proc.
+func readProcStat(pid int) (uint64, int, bool) {
+	if pid <= 0 {
+		return 0, 0, false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, 0, false
+	}
+	raw := string(data)
+	closeParen := strings.LastIndexByte(raw, ')')
+	if closeParen < 0 || closeParen+2 >= len(raw) {
+		return 0, 0, false
+	}
+	fields := strings.Fields(raw[closeParen+2:])
+	if len(fields) <= 19 {
+		return 0, 0, false
+	}
+	if fields[0] == "Z" {
+		return 0, 0, false
+	}
+	pgrp, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, false
+	}
+	startTicks, err := strconv.ParseUint(fields[19], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return startTicks, pgrp, true
+}
+
+func hasSessionGroupMember(pgid int, sessionID string) bool {
+	if pgid <= 0 || sessionID == "" {
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	needle := "KOTTOS_SESSION_ID=" + sessionID
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		_, pgrp, ok := readProcStat(pid)
+		if !ok || pgrp != pgid {
+			continue
+		}
+		if procHasEnv(pid, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func procHasEnv(pid int, exactEntry string) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if err != nil {
+		return false
+	}
+	for _, item := range strings.Split(string(data), "\x00") {
+		if item == exactEntry {
+			return true
+		}
+	}
+	return false
 }
 
 func terminateProcessGroup(pgid int, grace time.Duration) {
