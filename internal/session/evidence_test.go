@@ -502,14 +502,14 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 		openRes, err := mgr.Open(context.Background(), OpenOptions{
 			Profile:     p,
 			RequestID:   "req-auto-exp",
-			TTL:         150 * time.Millisecond,
+			TTL:         shortTTL,
 			EvidenceTTL: 150 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
 		// Wait past both TTL and evidence TTL before the first read.
-		time.Sleep(450 * time.Millisecond)
+		time.Sleep(time.Until(*openRes.Session.ExpiresAt) + 450*time.Millisecond)
 		if _, err := mgr.Evidence(openRes.Session.ID); !errors.Is(err, ErrEvidenceExpired) {
 			t.Fatalf("expected evidence to already be expired from expires_at, got %v", err)
 		}
@@ -757,14 +757,14 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 		openRes, err := mgr.Open(context.Background(), OpenOptions{
 			Profile:     p,
 			RequestID:   "req-late-close",
-			TTL:         200 * time.Millisecond,
+			TTL:         shortTTL,
 			EvidenceTTL: 200 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("open: %v", err)
 		}
 		// Wait past both TTL and evidence TTL, then call Close as the VERY FIRST command.
-		time.Sleep(550 * time.Millisecond)
+		time.Sleep(time.Until(*openRes.Session.ExpiresAt) + 550*time.Millisecond)
 		closeRes, err := mgr.CloseWithOptions(openRes.Session.ID, CloseOptions{RequestID: "req-late-close-1"})
 		if err != nil {
 			t.Fatalf("late close: %v", err)

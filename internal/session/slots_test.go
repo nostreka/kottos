@@ -18,6 +18,10 @@ import (
 	"github.com/nostreka/kottos/internal/sandbox"
 )
 
+// shortTTL is for tests that wait for the end of a session. The environment has to
+// start within it, which takes over a second on a busy machine.
+const shortTTL = 3 * time.Second
+
 func TestThreeParallelOpensWithTwoSlots(t *testing.T) {
 	binPath := buildExampleBinary(t)
 	stateDir := t.TempDir()
@@ -241,7 +245,7 @@ func TestTTLExpirationFreesSlotAndCleansVolume(t *testing.T) {
 		Profile:   p,
 		RequestID: "req-ttl-1",
 		MaxSlots:  1,
-		TTL:       1200 * time.Millisecond,
+		TTL:       shortTTL,
 	})
 	if err != nil {
 		t.Fatalf("Open(1): %v", err)
@@ -258,7 +262,7 @@ func TestTTLExpirationFreesSlotAndCleansVolume(t *testing.T) {
 	}
 
 	// Wait for TTL to elapse; sandbox-init should terminate the process and reconcile frees the slot.
-	time.Sleep(1600 * time.Millisecond)
+	time.Sleep(time.Until(*r1.Session.ExpiresAt) + 400*time.Millisecond)
 
 	got, err := mgr.Get(r1.Session.ID)
 	if err != nil {
