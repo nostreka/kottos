@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/nostreka/kottos/internal/buildinfo"
 	"github.com/nostreka/kottos/internal/profile"
 	"github.com/nostreka/kottos/internal/sandbox"
 	"github.com/nostreka/kottos/internal/session"
@@ -39,6 +40,7 @@ type jsonEnvelope struct {
 	RequestID     string                  `json:"request_id,omitempty"`
 	Command       string                  `json:"command,omitempty"`
 	Version       string                  `json:"version,omitempty"`
+	Build         *buildinfo.Info         `json:"build,omitempty"`
 	Reused        bool                    `json:"reused,omitempty"`
 	AlreadyClosed bool                    `json:"already_closed,omitempty"`
 	Session       *session.Session        `json:"session,omitempty"`
@@ -54,26 +56,27 @@ type jsonEnvelope struct {
 }
 
 type parsedFlags struct {
-	JSON        bool
-	RequestID   string
-	StateDir    string
-	Overlay     string
-	Policy      string
-	Owner       string
-	TTL         string
-	EvidenceTTL string
-	MaxSlots    string
-	Result      string
-	Summary     string
-	Artifacts   []string
-	Screenshots []string
-	Kind        string
-	Out         string
-	MaxBytes    string
-	IfLatest    string
-	All         bool
-	Help        bool
-	Args        []string
+	JSON            bool
+	RequestID       string
+	StateDir        string
+	Overlay         string
+	Policy          string
+	Owner           string
+	TTL             string
+	EvidenceTTL     string
+	MaxSlots        string
+	Result          string
+	Summary         string
+	Artifacts       []string
+	Screenshots     []string
+	Kind            string
+	Out             string
+	MaxBytes        string
+	IfLatest        string
+	All             bool
+	Help            bool
+	RequireProtocol string
+	Args            []string
 }
 
 // Run executes the kottos CLI with OS signal handling and returns the process exit code.
@@ -107,16 +110,7 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 
 	switch cmd {
 	case "version":
-		if flags.JSON {
-			return writeJSON(streams.Out, jsonEnvelope{
-				OK:        true,
-				RequestID: reqID,
-				Command:   "version",
-				Version:   Version,
-			})
-		}
-		fmt.Fprintf(streams.Out, "kottos %s (profile contract v%d)\n", Version, profile.SupportedVersion)
-		return 0
+		return runVersion(flags, reqID, streams)
 
 	case "open":
 		return runOpen(ctx, flags, reqID, streams)
@@ -136,6 +130,44 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 	default:
 		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, evidence, image, version, or help)", cmd))
 	}
+}
+
+func currentBuildInfo() buildinfo.Info {
+	info := buildinfo.Current()
+	if strings.TrimSpace(Version) != "" && Version != "dev" && info.Version == "dev" {
+		info.Version = Version
+	}
+	return info
+}
+
+func runVersion(flags parsedFlags, reqID string, streams IO) int {
+	if len(flags.Args) != 0 {
+		return writeError(streams, flags.JSON, "version", reqID, "invalid_arguments", errors.New("usage: kottos version [--require-protocol <n>] [--request-id <id>] [--json]"))
+	}
+
+	if strings.TrimSpace(flags.RequireProtocol) != "" {
+		required, err := strconv.Atoi(strings.TrimSpace(flags.RequireProtocol))
+		if err != nil || required < 1 {
+			return writeError(streams, flags.JSON, "version", reqID, "invalid_arguments", fmt.Errorf("invalid --require-protocol %q: expected positive integer", flags.RequireProtocol))
+		}
+		if err := buildinfo.CheckProtocol(required); err != nil {
+			return writeError(streams, flags.JSON, "version", reqID, errorCode(err), err)
+		}
+	}
+
+	info := currentBuildInfo()
+	if flags.JSON {
+		return writeJSON(streams.Out, jsonEnvelope{
+			OK:        true,
+			RequestID: reqID,
+			Command:   "version",
+			Version:   info.Version,
+			Build:     &info,
+		})
+	}
+	fmt.Fprintf(streams.Out, "kottos %s (commit %s, protocol v%d, profile contract v%d, source %s)\n",
+		info.Version, info.Commit, info.ProtocolVersion, info.ProfileVersion, info.SourceRepo)
+	return 0
 }
 
 func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
@@ -199,7 +231,7 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 		TTL:           ttl,
 		MaxSlots:      maxSlots,
 		EvidenceTTL:   evidenceTTL,
-		KottosVersion: Version,
+		KottosVersion: currentBuildInfo().Version,
 	})
 	if err != nil {
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
@@ -634,6 +666,13 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Out = v
 				i = next
+			case "--require-protocol":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.RequireProtocol = v
+				i = next
 			case "--max-bytes":
 				v, next, err := takeFlagValue(name, value, hasEq, args, i)
 				if err != nil {
@@ -691,6 +730,8 @@ func ensureRequestID(provided string) string {
 
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, buildinfo.ErrIncompatibleProtocol):
+		return "incompatible_protocol"
 	case errors.Is(err, profile.ErrUnsupportedVersion):
 		return "unsupported_profile_version"
 	case errors.Is(err, profile.ErrInvalidProfile):
@@ -856,7 +897,7 @@ Usage:
   kottos image promote <name>@<id> [--if-latest <id>|none] [--state-dir <dir>] [--json]
   kottos image list [<name>] [--state-dir <dir>] [--json]
   kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
-  kottos version [--json]
+  kottos version [--require-protocol <n>] [--json]
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,
