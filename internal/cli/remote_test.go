@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nostreka/kottos/internal/remote"
 	"github.com/nostreka/kottos/internal/session"
 )
 
@@ -762,6 +764,81 @@ func TestHostRefusesForwarding(t *testing.T) {
 	id := h.mustRun("image", "add", h.image("demo", "exec ./echo")).Image.ID
 	h.mustFail("forwarding_refused", "open", "demo@"+id)
 	h.expectNothingLeft()
+}
+
+// cutBetweenEntries returns the part of an archive before its second file.
+func cutBetweenEntries(t *testing.T, item remote.Item) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := remote.Pack(t.Context(), &buf, []remote.Item{item}); err != nil {
+		t.Fatal(err)
+	}
+	cut := bytes.Index(buf.Bytes(), []byte(item.Name+"/second"))
+	if cut <= 0 || cut%512 != 0 {
+		t.Fatalf("no entry boundary at %d", cut)
+	}
+	return buf.Bytes()[:cut]
+}
+
+func TestTransferCutBetweenEntries(t *testing.T) {
+	src, dir := t.TempDir(), t.TempDir()
+	for _, name := range []string{"first", "second"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// To the host: the overlay is incomplete, so nothing may start.
+	image := filepath.Join(dir, "image")
+	if err := os.Mkdir(image, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(image, "kottos.profile.json"), []byte(`{"version":1,"name":"demo","command":["sleep","60"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(dir, "state")
+	id := runJSON(t, "image", "add", image, "--state-dir", stateDir).Image.ID
+	var out bytes.Buffer
+	code := RunContext(t.Context(), []string{remote.Command, "1", "open", "--json", "--files", "--state-dir", stateDir,
+		"--overlay", "0/overlay", "--request-id", "req-cut", "--", "demo@" + id},
+		IO{In: bytes.NewReader(cutBetweenEntries(t, remote.Item{Name: "0/overlay", Path: src})), Out: &out})
+	if code == 0 || !strings.Contains(out.String(), "receive files") {
+		t.Errorf("an incomplete overlay was accepted: %s", out.String())
+	}
+	for _, s := range *runJSON(t, "status", "--all", "--state-dir", stateDir).Sessions {
+		t.Errorf("a session was started: %+v", s)
+		runCLI("close", s.ID, "--state-dir", stateDir)
+	}
+	if left, _ := os.ReadDir(filepath.Join(stateDir, "uploads")); len(left) != 0 {
+		t.Errorf("uploads are left: %v", left)
+	}
+
+	// From the host: the bundle is incomplete, so none may appear, whether ssh
+	// noticed the interruption or not.
+	answer, err := json.Marshal(jsonEnvelope{OK: true, Command: "evidence", Export: &session.ExportResult{Format: "dir"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := append([]byte(remote.Greeting()+"\n"+string(answer)+"\n"), cutBetweenEntries(t, remote.Item{Name: "bundle", Path: src})...)
+	if err := os.WriteFile(filepath.Join(dir, "answer"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	exports := filepath.Join(dir, "exports")
+	for exit, want := range map[int]string{0: "internal_error", 255: "connection_failed"} {
+		script := fmt.Sprintf("#!/bin/sh\ncat '%s/answer'\nexit %d\n", dir, exit)
+		if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, text, _ := runCLI("evidence", "export", "ses_ab", "--host", "host", "--out", filepath.Join(exports, "bundle"), "--json")
+		var env jsonEnvelope
+		if err := json.Unmarshal([]byte(text), &env); err != nil || env.OK || env.Error.Code != want {
+			t.Errorf("exit %d: expected %s, got %s", exit, want, text)
+		}
+		if left, _ := os.ReadDir(exports); len(left) != 0 {
+			t.Errorf("exit %d: left %v", exit, left)
+		}
+	}
 }
 
 func TestConnectNeedsHost(t *testing.T) {

@@ -105,7 +105,8 @@ func sshCommand(host string, options, args []string) (*exec.Cmd, error) {
 type Call struct {
 	Host string
 	Args []string
-	// Send writes the files that the command needs, if any.
+	// Send writes the files that the command needs, if any. It runs only after
+	// the host has shown that it is compatible.
 	Send func(io.Writer) error
 	// Receive reads the answer.
 	Receive func(io.Reader) error
@@ -139,10 +140,15 @@ func (c Call) Run(ctx context.Context) error {
 	}
 
 	var sendErr error
-	sent, done := make(chan struct{}), make(chan struct{})
+	compatible, sent, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(sent)
 		if c.Send == nil {
+			return
+		}
+		select {
+		case <-compatible:
+		case <-done:
 			return
 		}
 		// A closed pipe means that the other side has already answered.
@@ -176,7 +182,10 @@ func (c Call) Run(ctx context.Context) error {
 	noise, version, greeted := readGreeting(out)
 	var recvErr error
 	if greeted && version == Version {
+		close(compatible)
 		recvErr = c.Receive(out)
+	} else {
+		_ = stdin.Close() // Whatever answers there may wait for input.
 	}
 	_, _ = io.Copy(io.Discard, out)
 	close(done)

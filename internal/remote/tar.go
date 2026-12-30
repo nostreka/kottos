@@ -24,7 +24,11 @@ type Item struct {
 	SkipSpecial bool
 }
 
-// Pack writes items as a tar stream. Symbolic links below an item are sent as
+// archiveEnd follows a complete archive. A tar stream that is cut between two
+// entries looks complete to the reader.
+const archiveEnd = "kottos-archive-end\n"
+
+// Pack writes items as a tar stream, followed by archiveEnd. Symbolic links below an item are sent as
 // links and never followed.
 func Pack(ctx context.Context, w io.Writer, items []Item) error {
 	tw := tar.NewWriter(w)
@@ -54,7 +58,11 @@ func Pack(ctx context.Context, w io.Writer, items []Item) error {
 			return err
 		}
 	}
-	return tw.Close()
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, archiveEnd)
+	return err
 }
 
 func packEntry(tw *tar.Writer, name, path string, d fs.DirEntry, skipSpecial bool) error {
@@ -103,8 +111,9 @@ func packEntry(tw *tar.Writer, name, path string, d fs.DirEntry, skipSpecial boo
 	return fmt.Errorf("%s is not a file, directory or symbolic link", path)
 }
 
-// Unpack extracts a tar stream into the existing directory dir. Nothing is
-// written outside dir, and existing files are not replaced.
+// Unpack extracts what Pack wrote into the existing directory dir and fails when
+// a part is missing. Nothing is written outside dir, and existing files are not
+// replaced.
 func Unpack(ctx context.Context, r io.Reader, dir string, allowLinks bool) error {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -156,6 +165,10 @@ func Unpack(ctx context.Context, r io.Reader, dir string, allowLinks bool) error
 		default:
 			return fmt.Errorf("%w: %q has type %q", ErrUnsafeArchive, hdr.Name, hdr.Typeflag)
 		}
+	}
+	end := make([]byte, len(archiveEnd))
+	if _, err := io.ReadFull(r, end); err != nil || string(end) != archiveEnd {
+		return fmt.Errorf("read archive: %w", io.ErrUnexpectedEOF)
 	}
 	// Last and from the bottom, because a read-only directory accepts no files.
 	for i := len(dirs) - 1; i >= 0; i-- {
