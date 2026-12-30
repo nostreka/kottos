@@ -17,7 +17,11 @@ import (
 )
 
 const (
-	initPath = "/run/kottos/init"
+	// InitPath and StatusOption are arguments of bwrap by which the processes of
+	// an environment can be told from those of earlier versions.
+	InitPath     = "/run/kottos/init"
+	StatusOption = "--json-status-fd"
+
 	homePath = "/tmp/home"
 )
 
@@ -30,11 +34,23 @@ var systemFiles = []string{
 	"/etc/ld.so.cache", "/etc/localtime", "/etc/nsswitch.conf", "/etc/passwd", "/etc/pki", "/etc/ssl",
 }
 
+// Environment is a started plan.
+type Environment struct {
+	// PID of the process that supervises the environment on the host.
+	PID int
+	// Started is closed when the command of the profile runs, or never will.
+	Started <-chan struct{}
+	// Ended receives a value when the command has ended, and again when the
+	// whole environment has. Processes that the command left behind keep the
+	// environment running if it exited with 0. Then it is closed.
+	Ended <-chan error
+}
+
 // Start runs the plan and closes listener in this process. In the private
 // network the environment serves its own loopback port, and connections accepted
 // on listener are forwarded there. owner is an environment entry that identifies
 // the processes of this session from outside.
-func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, log *os.File) (*exec.Cmd, error) {
+func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, log *os.File) (*Environment, error) {
 	defer listener.Close()
 
 	bwrap, err := exec.LookPath("bwrap")
@@ -78,7 +94,6 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 	// The arguments travel over a pipe: they stay out of process listings and
 	// systemd-run cannot expand variables in them.
 	args := strings.Join(plan.bwrapArgs(self, env), "\x00") + "\x00"
-	command = append(command, "--args", "3", "--", initPath, initArg)
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Env = hostEnv
 	cmd.Dir = "/"
@@ -99,9 +114,23 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 		}()
 		cmd.ExtraFiles = append(cmd.ExtraFiles, r)
 	}
+	progressR, progressW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer progressW.Close()
+	statusR, statusW, err := os.Pipe()
+	if err != nil {
+		_ = progressR.Close()
+		return nil, err
+	}
+	defer statusW.Close()
+	cmd.ExtraFiles = append(cmd.ExtraFiles, progressW, statusR)
 	if !plan.hostNetwork {
 		file, err := listener.File()
 		if err != nil {
+			_ = progressR.Close()
+			_ = statusR.Close()
 			return nil, err
 		}
 		defer file.Close()
@@ -110,15 +139,42 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 		// The environment binds the port itself.
 		_ = listener.Close()
 	}
+	// bwrap closes the descriptor for its status before it runs anything.
+	command = append(command, "--args", "3", StatusOption, strconv.Itoa(3+len(cmd.ExtraFiles)), "--", InitPath, initArg)
+	cmd.Args = command
+	cmd.ExtraFiles = append(cmd.ExtraFiles, statusW)
 	if err := cmd.Start(); err != nil {
+		_ = progressR.Close()
+		_ = statusR.Close()
 		return nil, err
 	}
-	return cmd, nil
+	started, ended := make(chan struct{}), make(chan error, 2)
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		defer progressR.Close()
+		_, err := progressR.Read(make([]byte, 1))
+		close(started)
+		if err == nil {
+			if _, err = progressR.Read(make([]byte, 1)); err == nil {
+				ended <- nil
+			}
+		}
+	}()
+	go func() {
+		err := cmd.Wait()
+		// Until now, so that bwrap could still write the exit status.
+		_ = statusR.Close()
+		<-progressDone
+		ended <- err
+		close(ended)
+	}()
+	return &Environment{PID: cmd.Process.Pid, Started: started, Ended: ended}, nil
 }
 
 func (plan *Plan) bwrapArgs(self string, env []string) []string {
 	args := []string{
-		"--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
+		"--unshare-user", "--unshare-pid", "--as-pid-1", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
 		"--cap-drop", "ALL", "--clearenv",
 		"--ro-bind", "/usr", "/usr",
 		"--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", homePath,
@@ -177,7 +233,7 @@ func (plan *Plan) bwrapArgs(self string, env []string) []string {
 		}
 	}
 
-	args = append(args, "--ro-bind", self, initPath)
+	args = append(args, "--ro-bind", self, InitPath)
 	for _, dir := range append(hidden, "/") {
 		args = append(args, "--remount-ro", dir)
 	}

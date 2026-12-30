@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -467,7 +468,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	plan.SetDeadline(expiresAt)
 
 	env := buildEnv(opts.Profile, port, overlayAbs, sessionID, volumeDir, artifactsDir, slot, owner)
-	cmd, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
+	started, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
 	if err != nil {
 		_ = logFile.Close()
 		releaseReservation()
@@ -478,22 +479,21 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	}
 	_ = logFile.Close()
 
-	pid := cmd.Process.Pid
+	pid, waitDone := started.PID, started.Ended
 	pgid := pid
 	bootID := readBootID()
 	startTicks, _, _ := readProcStat(pid)
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
 
-	cleanup := func() {
-		terminateProcessGroup(pgid, 2*time.Second)
+	// cleanup returns the end of the log, which is complete once all is stopped.
+	cleanup := func() string {
+		stopEnvironment(pgid)
 		select {
 		case <-waitDone:
 		case <-time.After(1 * time.Second):
 		}
+		tail := logRedactor.Text(readLogTail(logPath, 512))
 		releaseReservation()
+		return tail
 	}
 
 	var endpoint string
@@ -505,8 +505,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		}
 		healthURL := endpoint + opts.Profile.Healthcheck.Path
 		if err := waitForHealth(ctx, healthURL, timeout, waitDone); err != nil {
-			tail := logRedactor.Text(readLogTail(logPath, 512))
-			cleanup()
+			tail := cleanup()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, fmt.Errorf("open canceled and cleaned up: %w", err)
 			}
@@ -519,11 +518,17 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 			return nil, fmt.Errorf("%w: %v", ErrStartFailed, err)
 		}
 	} else {
-		// Brief grace window to catch immediate startup failures.
+		// Brief grace window to catch immediate startup failures. Preparing the
+		// sandbox takes longer on a busy machine and does not count.
+		grace := make(chan struct{})
+		go func() {
+			<-started.Started
+			time.Sleep(150 * time.Millisecond)
+			close(grace)
+		}()
 		select {
 		case err := <-waitDone:
-			tail := logRedactor.Text(readLogTail(logPath, 512))
-			cleanup()
+			tail := cleanup()
 			if isSandboxFailure(tail) {
 				return nil, fmt.Errorf("%w: %s", sandbox.ErrUnavailable, tail)
 			}
@@ -534,7 +539,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		case <-ctx.Done():
 			cleanup()
 			return nil, fmt.Errorf("open canceled and cleaned up: %w", ctx.Err())
-		case <-time.After(150 * time.Millisecond):
+		case <-grace:
 		}
 		endpoint = fmt.Sprintf("http://127.0.0.1:%d", port)
 	}
@@ -742,7 +747,9 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 			}
 
 			if from == StateRunning {
-				terminateSession(sess, 3*time.Second)
+				terminateSession(sess)
+				// Evidence is kept from the end of the environment on.
+				now = time.Now().UTC()
 			}
 			m.removeVolume(sess.ID)
 
@@ -867,7 +874,7 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 	var endedAt time.Time
 	switch {
 	case s.ExpiresAt != nil && !now.Before(*s.ExpiresAt):
-		terminateSession(s, 2*time.Second)
+		terminateSession(s)
 		s.State = StateExpired
 		if s.Outcome == "" {
 			s.Outcome = OutcomeExpired
@@ -1312,7 +1319,7 @@ func procHasEnv(pid int, exactEntry string) bool {
 }
 
 // terminateSession stops the environment of a running session.
-func terminateSession(sess Session, grace time.Duration) {
+func terminateSession(sess Session) {
 	if !isSessionGroupOwned(sess) {
 		return
 	}
@@ -1320,7 +1327,7 @@ func terminateSession(sess Session, grace time.Duration) {
 	if pgid <= 0 {
 		pgid = sess.PID
 	}
-	terminateProcessGroup(pgid, grace)
+	stopEnvironment(pgid)
 }
 
 // terminateAbandoned stops the environment of an abandoned start, whose process
@@ -1349,7 +1356,7 @@ func (m *Manager) terminateAbandoned(sess Session) {
 			continue
 		}
 		if pgid, err := strconv.Atoi(fields[2]); err == nil {
-			terminateProcessGroup(pgid, 2*time.Second)
+			stopEnvironment(pgid)
 		}
 	}
 }
@@ -1364,11 +1371,57 @@ func procWritesTo(pid int, file fs.FileInfo) bool {
 	return false
 }
 
+// stopEnvironment ends the environment whose supervising process leads the
+// group pgid. Only the first process inside signals the command, because it knows
+// whether a lease, a lost supervisor or another close has already done so.
+func stopEnvironment(pgid int) {
+	// The first process needs a moment to notice.
+	grace := sandbox.StopGrace + 500*time.Millisecond
+	if pgid <= 0 || !stopsWithSupervisor(pgid) {
+		terminateProcessGroup(pgid, grace)
+		return
+	}
+	// While the group exists, no other process can get this PID.
+	_ = syscall.Kill(pgid, syscall.SIGKILL)
+	killGroupAfter(pgid, grace)
+}
+
+// stopsWithSupervisor reports whether an environment ends when its supervisor
+// does. Those that v0.2.0 and older started do not. They keep a bwrap process
+// without a status descriptor in the group.
+func stopsWithSupervisor(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if _, pgrp, ok := readProcStat(pid); !ok || pgrp != pgid {
+			continue
+		}
+		data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		args := strings.Split(string(data), "\x00")
+		if slices.Contains(args, sandbox.InitPath) && slices.Contains(args, "--args") && !slices.Contains(args, sandbox.StatusOption) {
+			return false
+		}
+	}
+	return true
+}
+
+// terminateProcessGroup asks every process of a group to end, and kills those
+// that are left after grace.
 func terminateProcessGroup(pgid int, grace time.Duration) {
 	if pgid <= 0 {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	killGroupAfter(pgid, grace)
+}
+
+func killGroupAfter(pgid int, grace time.Duration) {
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if !isProcessGroupAlive(pgid) {

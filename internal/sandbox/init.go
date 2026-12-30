@@ -14,15 +14,19 @@ import (
 	"time"
 
 	"github.com/nostreka/kottos/internal/redact"
-	"golang.org/x/sys/unix"
 )
 
 const initArg = "__sandbox-init"
 
+// StopGrace is how long an environment may take to stop before it is killed.
+const StopGrace = 3 * time.Second
+
 // Descriptors that Start passes to the first process of the environment.
 const (
 	configFD   = 4
-	listenerFD = 5
+	progressFD = 5
+	statusFD   = 6
+	listenerFD = 7
 )
 
 type initConfig struct {
@@ -48,6 +52,8 @@ func RunInit() {
 	os.Exit(code)
 }
 
+// runInit is the first process of the environment's PID namespace. The kernel
+// ends all others with it, so nothing can outlive the deadline it enforces.
 func runInit() (int, error) {
 	// The listener belongs to the host network. Keep the command from taking it
 	// out of this process.
@@ -56,7 +62,21 @@ func runInit() (int, error) {
 	}
 	// Signals reach the whole process group. Outlive the command to report its
 	// exit code. Notify, unlike Ignore, is not inherited by the command.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGHUP)
+	terminated := make(chan os.Signal, 1)
+	signal.Notify(terminated, syscall.SIGTERM)
+
+	// Tells the opener with one byte each that the command runs and has exited.
+	syscall.CloseOnExec(progressFD)
+	progress := os.NewFile(progressFD, "progress")
+
+	// Only bwrap on the host holds the other end, so this one ends with it.
+	syscall.CloseOnExec(statusFD)
+	orphaned := make(chan struct{}, 1)
+	go func() {
+		_, _ = io.Copy(io.Discard, os.NewFile(statusFD, "bwrap status"))
+		orphaned <- struct{}{}
+	}()
 
 	configFile := os.NewFile(configFD, "config")
 	var config initConfig
@@ -76,9 +96,6 @@ func runInit() (int, error) {
 		go forward(listener, net.JoinHostPort("127.0.0.1", strconv.Itoa(config.ForwardPort)))
 	}
 
-	// Pipe child stdout/stderr through an explicit *os.File pipe so cmd.Wait
-	// returns immediately when the main command exits even if a background child
-	// still holds stdout open.
 	logR, logW, err := os.Pipe()
 	if err != nil {
 		return 126, fmt.Errorf("create log pipe: %w", err)
@@ -100,38 +117,12 @@ func runInit() (int, error) {
 		defer close(copyDone)
 		_, _ = io.Copy(logWriter, logR)
 	}()
-	drainLogs := func(killChildren bool) {
-		if killChildren {
-			// Kill any remaining background processes in this PID namespace so they
-			// release inherited stdout/stderr descriptors and io.Copy reaches EOF.
-			_ = syscall.Kill(-1, syscall.SIGKILL)
-			select {
-			case <-copyDone:
-			case <-time.After(5 * time.Second):
-			}
-		} else {
-			// Exit code 0 may leave an intentional surviving child; do not kill it.
-			// Wait until EOF or until the pipe buffer is empty (TIOCINQ/FIONREAD == 0),
-			// using SyscallConn so logR stays in Go's netpoller and Close() unblocks io.Copy immediately.
-			if n, ierr := pipeUnreadBytes(logR); ierr != nil || n > 0 {
-				deadline := time.Now().Add(5 * time.Second)
-				ticker := time.NewTicker(5 * time.Millisecond)
-				defer ticker.Stop()
-			drainWait:
-				for {
-					select {
-					case <-copyDone:
-						break drainWait
-					case <-ticker.C:
-						if n, ierr := pipeUnreadBytes(logR); ierr == nil && n == 0 {
-							break drainWait
-						}
-						if time.Now().After(deadline) {
-							break drainWait
-						}
-					}
-				}
-			}
+	finish := func() {
+		// Whatever is left releases the log pipe, so io.Copy reaches its end.
+		_ = syscall.Kill(-1, syscall.SIGKILL)
+		select {
+		case <-copyDone:
+		case <-time.After(5 * time.Second):
 		}
 		_ = logR.SetReadDeadline(time.Now())
 		_ = logR.Close()
@@ -142,68 +133,91 @@ func runInit() (int, error) {
 		_ = logWriter.Close()
 	}
 
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
+	_, _ = progress.Write([]byte{0})
+	exited, allExited := reap(cmd.Process.Pid)
 
 	var ttlC <-chan time.Time
 	if config.DeadlineUnixNano > 0 {
-		remaining := time.Until(time.Unix(0, config.DeadlineUnixNano))
-		if remaining <= 0 {
-			remaining = time.Nanosecond
-		}
-		timer := time.NewTimer(remaining)
+		timer := time.NewTimer(time.Until(time.Unix(0, config.DeadlineUnixNano)))
 		defer timer.Stop()
 		ttlC = timer.C
 	}
 
-	select {
-	case err = <-waitDone:
-	case <-ttlC:
-		// Signal every process in this PID namespace (except PID 1) to shut down cleanly.
-		_ = syscall.Kill(-1, syscall.SIGTERM)
+	stopCode := 0
+	var killC <-chan time.Time
+	stop := func(code int) {
+		if killC == nil {
+			stopCode, killC = code, time.After(StopGrace)
+		}
+	}
+	for {
 		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
+		case status := <-exited:
+			code := status.ExitStatus()
+			if status.Signaled() {
+				code = 128 + int(status.Signal())
+			}
+			if killC != nil {
+				code = stopCode
+			}
+			if killC != nil || code != 0 {
+				finish()
+				return code, nil
+			}
+			// The command may leave processes behind on purpose. Stay with them,
+			// but let the opener know.
+			_, _ = progress.Write([]byte{0})
+		case <-allExited:
+			finish()
+			return stopCode, nil
+		case <-terminated:
+			// The command is in the same process group and got the signal too.
+			stop(128 + int(syscall.SIGTERM))
+		case <-orphaned:
+			// Somebody who signals the group ends bwrap as well. Do not repeat it,
+			// because many programs take a second one as an order to give up.
+			select {
+			case <-terminated:
+			case <-time.After(50 * time.Millisecond):
+				if killC == nil {
+					_ = syscall.Kill(-1, syscall.SIGTERM)
+				}
+			}
+			stop(128 + int(syscall.SIGTERM))
+		case <-ttlC:
+			if killC == nil {
+				_ = syscall.Kill(-1, syscall.SIGTERM)
+			}
+			stop(124)
+		case <-killC:
+			finish()
+			return stopCode, nil
 		}
-		drainLogs(true)
-		// Exiting PID 1 causes the kernel to SIGKILL any remaining processes in the namespace.
-		return 124, nil
 	}
-	drainLogs(err != nil)
-
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			return 128 + int(status.Signal()), nil
-		}
-		return exit.ExitCode(), nil
-	}
-	if err != nil {
-		return 127, err
-	}
-	return 0, nil
 }
 
-// pipeUnreadBytes queries the kernel pipe buffer size via SyscallConn so f
-// stays registered with Go's netpoller (unlike f.Fd(), which switches it to
-// blocking mode and prevents Close() from waking a blocked Read()).
-func pipeUnreadBytes(f *os.File) (int, error) {
-	rc, err := f.SyscallConn()
-	if err != nil {
-		return 0, err
-	}
-	var (
-		n    int
-		ierr error
-	)
-	if err := rc.Control(func(fd uintptr) {
-		n, ierr = unix.IoctlGetInt(int(fd), unix.TIOCINQ)
-	}); err != nil {
-		return 0, err
-	}
-	return n, ierr
+// reap collects every process that ends in the environment, as its first
+// process has to. exited delivers the status of the process main. allExited is
+// closed when no process is left, but never before that status was received.
+func reap(main int) (exited <-chan syscall.WaitStatus, allExited <-chan struct{}) {
+	status, done := make(chan syscall.WaitStatus), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			var ws syscall.WaitStatus
+			pid, err := syscall.Wait4(-1, &ws, 0, nil)
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if err != nil {
+				return
+			}
+			if pid == main {
+				status <- ws
+			}
+		}
+	}()
+	return status, done
 }
 
 func forward(listener net.Listener, target string) {
