@@ -41,9 +41,21 @@ CREATE TABLE IF NOT EXISTS sessions (
 	memory_mb           INTEGER NOT NULL DEFAULT 0,
 	cpus                REAL NOT NULL DEFAULT 0,
 	processes           INTEGER NOT NULL DEFAULT 0,
-	created_at          TEXT NOT NULL,
-	updated_at          TEXT NOT NULL,
-	closed_at           TEXT NOT NULL DEFAULT ''
+	created_at           TEXT NOT NULL,
+	updated_at           TEXT NOT NULL,
+	closed_at            TEXT NOT NULL DEFAULT '',
+	kottos_version       TEXT NOT NULL DEFAULT '',
+	profile_sha256       TEXT NOT NULL DEFAULT '',
+	overlay_sha256       TEXT NOT NULL DEFAULT '',
+	artifacts_dir        TEXT NOT NULL DEFAULT '',
+	ready_at             TEXT NOT NULL DEFAULT '',
+	outcome              TEXT NOT NULL DEFAULT '',
+	summary              TEXT NOT NULL DEFAULT '',
+	evidence_ttl_seconds     INTEGER NOT NULL DEFAULT 0,
+	evidence_ttl_ms          INTEGER NOT NULL DEFAULT 0,
+	max_evidence_ttl_seconds INTEGER NOT NULL DEFAULT 0,
+	evidence_expires_at      TEXT NOT NULL DEFAULT '',
+	evidence_expired         INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_slot
 	ON sessions(slot) WHERE slot IS NOT NULL;
@@ -54,7 +66,10 @@ const sessionColumns = `
 	work_dir, volume_dir, network, overlay, request_id, close_request_id,
 	pid, pgid, boot_id, process_start_ticks, port, endpoint, log_path,
 	ttl_seconds, expires_at, memory_mb, cpus, processes,
-	created_at, updated_at, closed_at
+	created_at, updated_at, closed_at,
+	kottos_version, profile_sha256, overlay_sha256, artifacts_dir,
+	ready_at, outcome, summary, evidence_ttl_seconds, evidence_ttl_ms, max_evidence_ttl_seconds,
+	evidence_expires_at, evidence_expired
 `
 
 type store struct {
@@ -79,8 +94,10 @@ func openStore(dbPath string) (*store, error) {
 				return err
 			}
 		}
-		_, err := db.Exec(schemaSQL)
-		return err
+		if _, err := db.Exec(schemaSQL); err != nil {
+			return err
+		}
+		return migrateSchema(db)
 	})
 	if err != nil {
 		_ = db.Close()
@@ -428,6 +445,18 @@ func upsertSessionExec(ctx context.Context, conn *sql.Conn, sess Session) error 
 	if sess.ClosedAt != nil {
 		closedAt = sess.ClosedAt.UTC().Format(time.RFC3339Nano)
 	}
+	readyAt := ""
+	if sess.ReadyAt != nil {
+		readyAt = sess.ReadyAt.UTC().Format(time.RFC3339Nano)
+	}
+	evidenceExpiresAt := ""
+	if sess.EvidenceExpiresAt != nil {
+		evidenceExpiresAt = sess.EvidenceExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	evidenceExpired := 0
+	if sess.EvidenceExpired {
+		evidenceExpired = 1
+	}
 
 	var memMB, procs int
 	var cpus float64
@@ -443,13 +472,19 @@ INSERT INTO sessions (
 	work_dir, volume_dir, network, overlay, request_id, close_request_id,
 	pid, pgid, boot_id, process_start_ticks, port, endpoint, log_path,
 	ttl_seconds, expires_at, memory_mb, cpus, processes,
-	created_at, updated_at, closed_at
+	created_at, updated_at, closed_at,
+	kottos_version, profile_sha256, overlay_sha256, artifacts_dir,
+	ready_at, outcome, summary, evidence_ttl_seconds, evidence_ttl_ms, max_evidence_ttl_seconds,
+	evidence_expires_at, evidence_expired
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?,
-	?, ?, ?
+	?, ?, ?,
+	?, ?, ?, ?,
+	?, ?, ?, ?, ?, ?,
+	?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	slot = excluded.slot,
 	state = excluded.state,
@@ -478,15 +513,85 @@ INSERT INTO sessions (
 	processes = excluded.processes,
 	created_at = excluded.created_at,
 	updated_at = excluded.updated_at,
-	closed_at = excluded.closed_at
+	closed_at = excluded.closed_at,
+	kottos_version = excluded.kottos_version,
+	profile_sha256 = excluded.profile_sha256,
+	overlay_sha256 = excluded.overlay_sha256,
+	artifacts_dir = excluded.artifacts_dir,
+	ready_at = excluded.ready_at,
+	outcome = excluded.outcome,
+	summary = excluded.summary,
+	evidence_ttl_seconds = excluded.evidence_ttl_seconds,
+	evidence_ttl_ms = excluded.evidence_ttl_ms,
+	max_evidence_ttl_seconds = excluded.max_evidence_ttl_seconds,
+	evidence_expires_at = excluded.evidence_expires_at,
+	evidence_expired = excluded.evidence_expired
 `,
 		sess.ID, slotVal, string(sess.State), sess.Owner, sess.ProfileName, sess.ProfileVersion, sess.ProfileChannel, sess.ProfilePath,
 		sess.WorkDir, sess.VolumeDir, sess.Network, sess.Overlay, sess.RequestID, sess.CloseRequestID,
 		sess.PID, sess.PGID, sess.BootID, int64(sess.ProcessStartTicks), sess.Port, sess.Endpoint, sess.LogPath,
 		sess.TTLSeconds, expiresAt, memMB, cpus, procs,
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano), sess.UpdatedAt.UTC().Format(time.RFC3339Nano), closedAt,
+		sess.KottosVersion, sess.ProfileSHA256, sess.OverlaySHA256, sess.ArtifactsDir,
+		readyAt, sess.Outcome, sess.Summary, sess.EvidenceTTLSeconds, sess.EvidenceTTLMS, sess.MaxEvidenceTTLSeconds,
+		evidenceExpiresAt, evidenceExpired,
 	)
 	return err
+}
+
+func migrateSchema(db *sql.DB) error {
+	rows, err := db.Query("PRAGMA table_info(sessions);")
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	additions := []struct {
+		name string
+		ddl  string
+	}{
+		{"kottos_version", "TEXT NOT NULL DEFAULT ''"},
+		{"profile_sha256", "TEXT NOT NULL DEFAULT ''"},
+		{"overlay_sha256", "TEXT NOT NULL DEFAULT ''"},
+		{"artifacts_dir", "TEXT NOT NULL DEFAULT ''"},
+		{"ready_at", "TEXT NOT NULL DEFAULT ''"},
+		{"outcome", "TEXT NOT NULL DEFAULT ''"},
+		{"summary", "TEXT NOT NULL DEFAULT ''"},
+		{"evidence_ttl_seconds", "INTEGER NOT NULL DEFAULT 0"},
+		{"evidence_ttl_ms", "INTEGER NOT NULL DEFAULT 0"},
+		{"max_evidence_ttl_seconds", "INTEGER NOT NULL DEFAULT 0"},
+		{"evidence_expires_at", "TEXT NOT NULL DEFAULT ''"},
+		{"evidence_expired", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, col := range additions {
+		if existing[col.name] {
+			continue
+		}
+		if _, err := db.Exec("ALTER TABLE sessions ADD COLUMN " + col.name + " " + col.ddl); err != nil {
+			return fmt.Errorf("migrate column %s: %w", col.name, err)
+		}
+	}
+	return nil
 }
 
 type rowScanner interface {
@@ -503,9 +608,12 @@ func scanSession(row rowScanner) (Session, error) {
 		memMB      int
 		cpus       float64
 		procs      int
-		createdStr string
-		updatedStr string
-		closedStr  string
+		createdStr         string
+		updatedStr         string
+		closedStr          string
+		readyStr           string
+		evidenceExpiresStr string
+		evidenceExpiredInt int
 	)
 	err := row.Scan(
 		&sess.ID, &slotVal, &stateStr, &sess.Owner, &sess.ProfileName, &sess.ProfileVersion, &sess.ProfileChannel, &sess.ProfilePath,
@@ -513,6 +621,9 @@ func scanSession(row rowScanner) (Session, error) {
 		&sess.PID, &sess.PGID, &sess.BootID, &startTicks, &sess.Port, &sess.Endpoint, &sess.LogPath,
 		&sess.TTLSeconds, &expiresStr, &memMB, &cpus, &procs,
 		&createdStr, &updatedStr, &closedStr,
+		&sess.KottosVersion, &sess.ProfileSHA256, &sess.OverlaySHA256, &sess.ArtifactsDir,
+		&readyStr, &sess.Outcome, &sess.Summary, &sess.EvidenceTTLSeconds, &sess.EvidenceTTLMS, &sess.MaxEvidenceTTLSeconds,
+		&evidenceExpiresStr, &evidenceExpiredInt,
 	)
 	if err != nil {
 		return Session{}, err
@@ -521,6 +632,7 @@ func scanSession(row rowScanner) (Session, error) {
 		sess.Slot = int(slotVal.Int64)
 	}
 	sess.State = State(stateStr)
+	sess.EvidenceExpired = evidenceExpiredInt != 0
 	if startTicks > 0 {
 		sess.ProcessStartTicks = uint64(startTicks)
 	}
@@ -549,6 +661,16 @@ func scanSession(row rowScanner) (Session, error) {
 	if closedStr != "" {
 		if t, err := time.Parse(time.RFC3339Nano, closedStr); err == nil {
 			sess.ClosedAt = &t
+		}
+	}
+	if readyStr != "" {
+		if t, err := time.Parse(time.RFC3339Nano, readyStr); err == nil {
+			sess.ReadyAt = &t
+		}
+	}
+	if evidenceExpiresStr != "" {
+		if t, err := time.Parse(time.RFC3339Nano, evidenceExpiresStr); err == nil {
+			sess.EvidenceExpiresAt = &t
 		}
 	}
 	return sess, nil

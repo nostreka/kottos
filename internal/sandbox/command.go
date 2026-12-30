@@ -60,7 +60,10 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 		return nil, fmt.Errorf("%w: locate kottos: %v", ErrUnavailable, err)
 	}
 
-	config := initConfig{Command: plan.command}
+	config := initConfig{
+		Command:       plan.command,
+		RedactSecrets: plan.redactSecrets,
+	}
 	if !plan.hostNetwork {
 		config.ForwardPort = listener.Addr().(*net.TCPAddr).Port
 	}

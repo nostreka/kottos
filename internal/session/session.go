@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/nostreka/kottos/internal/profile"
+	"github.com/nostreka/kottos/internal/redact"
 	"github.com/nostreka/kottos/internal/sandbox"
 )
 
@@ -80,21 +81,46 @@ type Session struct {
 	TTLSeconds        int                `json:"ttl_seconds,omitempty"`
 	ExpiresAt         *time.Time         `json:"expires_at,omitempty"`
 	Limits            *profile.Resources `json:"limits,omitempty"`
-	CreatedAt         time.Time          `json:"created_at"`
-	UpdatedAt         time.Time          `json:"updated_at"`
-	ClosedAt          *time.Time         `json:"closed_at,omitempty"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
+	ClosedAt           *time.Time         `json:"closed_at,omitempty"`
+	KottosVersion      string             `json:"kottos_version,omitempty"`
+	ProfileSHA256      string             `json:"profile_sha256,omitempty"`
+	OverlaySHA256      string             `json:"overlay_sha256,omitempty"`
+	ArtifactsDir       string             `json:"artifacts_dir,omitempty"`
+	ReadyAt            *time.Time         `json:"ready_at,omitempty"`
+	Outcome            string             `json:"outcome,omitempty"`
+	Summary            string             `json:"summary,omitempty"`
+	EvidenceTTLSeconds    int                `json:"evidence_ttl_seconds,omitempty"`
+	EvidenceTTLMS         int64              `json:"evidence_ttl_ms,omitempty"`
+	MaxEvidenceTTLSeconds int                `json:"max_evidence_ttl_seconds,omitempty"`
+	EvidenceExpiresAt     *time.Time         `json:"evidence_expires_at,omitempty"`
+	EvidenceExpired       bool               `json:"evidence_expired,omitempty"`
 }
 
 // OpenOptions configures Manager.Open.
 type OpenOptions struct {
 	Profile *profile.Profile
 	// Policy is what the operator allows. Nil allows only the defaults.
-	Policy    *sandbox.Policy
-	Overlay   string
-	RequestID string
-	Owner     string
-	TTL       time.Duration
-	MaxSlots  int
+	Policy        *sandbox.Policy
+	Overlay       string
+	RequestID     string
+	Owner         string
+	TTL           time.Duration
+	MaxSlots      int
+	EvidenceTTL   time.Duration
+	KottosVersion string
+}
+
+// CloseOptions configures Manager.CloseWithOptions.
+type CloseOptions struct {
+	RequestID   string
+	Outcome     string
+	Summary     string
+	Artifacts   []string
+	Screenshots []string
+	EvidenceTTL time.Duration
+	Policy      *sandbox.Policy
 }
 
 // OpenResult is returned by Manager.Open.
@@ -111,8 +137,9 @@ type CloseResult struct {
 
 // Manager coordinates local environment sessions under a state directory.
 type Manager struct {
-	StateDir string
-	store    *store
+	StateDir    string
+	rawStateDir string
+	store       *store
 }
 
 // NewManager creates a Manager backed by SQLite inside stateDir.
@@ -124,7 +151,7 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
-	for _, sub := range []string{"sessions", "volumes"} {
+	for _, sub := range []string{"sessions", "volumes", "evidence"} {
 		if err := os.MkdirAll(filepath.Join(absDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create state directory: %w", err)
 		}
@@ -137,7 +164,7 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	mgr := &Manager{StateDir: realDir, store: st}
+	mgr := &Manager{StateDir: realDir, rawStateDir: absDir, store: st}
 	if err := mgr.importLegacySessions(); err != nil {
 		_ = st.close()
 		return nil, err
@@ -246,6 +273,11 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		return nil, err
 	}
 
+	evidenceTTL, err := resolveEvidenceTTL(opts.EvidenceTTL, opts.Policy)
+	if err != nil {
+		return nil, err
+	}
+
 	var overlayAbs string
 	if strings.TrimSpace(opts.Overlay) != "" {
 		abs, err := filepath.Abs(opts.Overlay)
@@ -286,7 +318,29 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	}
 
 	volumeDir := m.volumePath(sessionID)
+	artifactsDir := m.artifactsPath(sessionID)
 	logPath := m.logPath(sessionID)
+
+	profileSHA256 := opts.Profile.SHA256
+	if profileSHA256 == "" && opts.Profile.SourcePath != "" {
+		profileSHA256, _ = hashFileSHA256(opts.Profile.SourcePath)
+	}
+	overlaySHA256 := ""
+	if overlayAbs != "" {
+		overlaySHA256 = hashPathSHA256(overlayAbs)
+	}
+	evidenceTTLSeconds := int(math.Ceil(evidenceTTL.Seconds()))
+	if evidenceTTLSeconds < 1 {
+		evidenceTTLSeconds = 1
+	}
+	evidenceTTLMS := evidenceTTL.Milliseconds()
+	if evidenceTTLMS < 1 {
+		evidenceTTLMS = 1
+	}
+	maxEvidenceTTLSeconds := 0
+	if opts.Policy != nil && opts.Policy.MaxEvidenceTTLSeconds > 0 {
+		maxEvidenceTTLSeconds = opts.Policy.MaxEvidenceTTLSeconds
+	}
 
 	var limits *profile.Resources
 	if r := plan.Resources(); r != (profile.Resources{}) {
@@ -297,26 +351,33 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	openerPID := os.Getpid()
 	openerTicks, _, _ := readProcStat(openerPID)
 	candidate := Session{
-		ID:             sessionID,
-		State:          StateStarting,
-		Owner:          owner,
-		ProfileName:    opts.Profile.Name,
-		ProfileVersion: opts.Profile.Version,
-		ProfileChannel: opts.Profile.Channel,
-		ProfilePath:    opts.Profile.SourcePath,
-		WorkDir:        opts.Profile.ResolvedWorkdir,
-		VolumeDir:      volumeDir,
-		Network:        plan.Network(),
-		Overlay:        overlayAbs,
-		RequestID:      reqID,
-		PID:            openerPID,
-		BootID:         readBootID(),
-		LogPath:        logPath,
-		TTLSeconds:     ttlSeconds,
-		ExpiresAt:      &expiresAt,
-		Limits:         limits,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:                    sessionID,
+		State:                 StateStarting,
+		Owner:                 owner,
+		ProfileName:           opts.Profile.Name,
+		ProfileVersion:        opts.Profile.Version,
+		ProfileChannel:        opts.Profile.Channel,
+		ProfilePath:           opts.Profile.SourcePath,
+		WorkDir:               opts.Profile.ResolvedWorkdir,
+		VolumeDir:             volumeDir,
+		Network:               plan.Network(),
+		Overlay:               overlayAbs,
+		RequestID:             reqID,
+		PID:                   openerPID,
+		BootID:                readBootID(),
+		LogPath:               logPath,
+		TTLSeconds:            ttlSeconds,
+		ExpiresAt:             &expiresAt,
+		Limits:                limits,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+		KottosVersion:         opts.KottosVersion,
+		ProfileSHA256:         profileSHA256,
+		OverlaySHA256:         overlaySHA256,
+		ArtifactsDir:          artifactsDir,
+		EvidenceTTLSeconds:    evidenceTTLSeconds,
+		EvidenceTTLMS:         evidenceTTLMS,
+		MaxEvidenceTTLSeconds: maxEvidenceTTLSeconds,
 
 		ProcessStartTicks: openerTicks,
 	}
@@ -342,6 +403,17 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		releaseReservation()
 		return nil, err
 	}
+	if err := os.MkdirAll(artifactsDir, 0o700); err != nil {
+		releaseReservation()
+		return nil, fmt.Errorf("%w: create artifacts directory: %v", ErrStartFailed, err)
+	}
+	if err := plan.AddArtifacts(artifactsDir); err != nil {
+		releaseReservation()
+		return nil, err
+	}
+	secretLiterals := redact.ExtractSensitiveEnv(opts.Profile.Env)
+	plan.SetRedactSecrets(secretLiterals)
+	logRedactor := redact.New(secretLiterals...)
 
 	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -361,7 +433,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	expiresAt = time.Now().UTC().Add(ttl)
 	plan.SetDeadline(expiresAt)
 
-	env := buildEnv(opts.Profile, port, overlayAbs, sessionID, volumeDir, slot, owner)
+	env := buildEnv(opts.Profile, port, overlayAbs, sessionID, volumeDir, artifactsDir, slot, owner)
 	cmd, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
 	if err != nil {
 		_ = logFile.Close()
@@ -400,7 +472,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		}
 		healthURL := endpoint + opts.Profile.Healthcheck.Path
 		if err := waitForHealth(ctx, healthURL, timeout, waitDone); err != nil {
-			tail := readLogTail(logPath, 512)
+			tail := logRedactor.Text(readLogTail(logPath, 512))
 			cleanup()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, fmt.Errorf("open canceled and cleaned up: %w", err)
@@ -417,7 +489,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		// Brief grace window to catch immediate startup failures.
 		select {
 		case err := <-waitDone:
-			tail := readLogTail(logPath, 512)
+			tail := logRedactor.Text(readLogTail(logPath, 512))
 			cleanup()
 			if isSandboxFailure(tail) {
 				return nil, fmt.Errorf("%w: %s", sandbox.ErrUnavailable, tail)
@@ -444,6 +516,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	sess.Port = port
 	sess.Endpoint = endpoint
 	sess.ExpiresAt = &expiresAt
+	sess.ReadyAt = &readyAt
 	sess.UpdatedAt = readyAt
 
 	saved, err := m.store.saveSession(sess, StateStarting)
@@ -485,7 +558,10 @@ func (m *Manager) List(includeClosed bool) ([]Session, error) {
 		if errors.Is(err, ErrSessionNotFound) {
 			continue
 		}
-		if err != nil {
+		if errors.Is(err, errEvidenceCleanup) {
+			// Leave EvidenceExpired=false so cleanup retries later; do not fail listing other sessions.
+			reconciled = sess
+		} else if err != nil {
 			return nil, err
 		}
 		if !includeClosed && (reconciled.State == StateClosed || reconciled.State == StateExpired) {
@@ -505,6 +581,17 @@ func (m *Manager) List(includeClosed bool) ([]Session, error) {
 
 // Close stops the session's process group, cleans up its volume, releases its slot, and marks the session closed.
 func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
+	return m.CloseWithOptions(id, CloseOptions{RequestID: requestID})
+}
+
+// CloseWithOptions closes a session while recording optional test outcome, summary,
+// attached artifacts/screenshots, and post-close evidence retention.
+func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, error) {
+	outcome, err := NormalizeOutcome(opts.Outcome)
+	if err != nil {
+		return nil, err
+	}
+
 	for {
 		stored, err := m.store.getSession(id)
 		if err != nil {
@@ -516,38 +603,173 @@ func (m *Manager) Close(id string, requestID string) (*CloseResult, error) {
 		}
 
 		from := sess.State
+		now := time.Now().UTC()
 		switch from {
 		case StateClosed, StateExpired:
 			m.removeVolume(sess.ID)
+			sess, err = m.expireEvidenceIfDue(sess)
+			if err != nil {
+				return nil, err
+			}
 			return &CloseResult{Session: sess, AlreadyClosed: true}, nil
 		case StateStarting:
 			if !abandoned {
 				return nil, fmt.Errorf("%w: session %s is still starting; retry close once startup finishes", ErrSessionStarting, sess.ID)
 			}
+		case StateRunning:
+			// If the session already exceeded its TTL before close was called,
+			// reconcile it first so ClosedAt and EvidenceExpiresAt count from ExpiresAt.
+			if sess.ExpiresAt != nil && !now.Before(*sess.ExpiresAt) {
+				reconciled, rerr := m.reconcile(sess)
+				if rerr != nil {
+					return nil, rerr
+				}
+				return &CloseResult{Session: reconciled, AlreadyClosed: true}, nil
+			}
+		case StateStopped:
+			sess, err = m.expireEvidenceIfDue(sess)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		var overrideEvidenceTTL time.Duration
+		if opts.EvidenceTTL != 0 {
+			effectivePolicy := opts.Policy
+			if sess.MaxEvidenceTTLSeconds > 0 {
+				pCopy := sandbox.Policy{Version: sandbox.PolicyVersion}
+				if effectivePolicy != nil {
+					pCopy = *effectivePolicy
+				}
+				if pCopy.MaxEvidenceTTLSeconds == 0 || sess.MaxEvidenceTTLSeconds < pCopy.MaxEvidenceTTLSeconds {
+					pCopy.MaxEvidenceTTLSeconds = sess.MaxEvidenceTTLSeconds
+				}
+				effectivePolicy = &pCopy
+			}
+			overrideEvidenceTTL, err = resolveEvidenceTTL(opts.EvidenceTTL, effectivePolicy)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		redactor, redactorOK := m.sessionRedactor(sess)
+
+		if from == StateStarting {
 			m.terminateAbandoned(sess)
-			_ = os.Remove(m.logPath(sess.ID))
+			_ = removeFileIfExists(m.logPath(sess.ID))
+			_ = m.removeEvidence(sess.ID)
+			m.removeVolume(sess.ID)
 			// The request never got its environment, so it may be repeated.
 			sess.RequestID = "released_" + sess.ID
 			sess.LogPath = ""
+			sess.ArtifactsDir = ""
+			sess.EvidenceExpired = true
 			sess.PID, sess.BootID, sess.ProcessStartTicks = 0, "", 0
-		case StateRunning:
-			terminateSession(sess, 3*time.Second)
-		}
-		m.removeVolume(sess.ID)
+			sess.ClosedAt = &now
+		} else {
+			// Validate and copy attachments BEFORE terminating the process or removing
+			// the volume so files inside KOTTOS_VOLUME can be attached safely and copy
+			// errors leave the session state consistent. When the profile is missing or
+			// modified (!redactorOK), skip text log artifacts instead of leaking unredacted text.
+			var safeArtifacts []string
+			for _, p := range opts.Artifacts {
+				if !redactorOK && isTextArtifact(p) {
+					continue
+				}
+				safeArtifacts = append(safeArtifacts, p)
+			}
+			var safeScreenshots []string
+			for _, p := range opts.Screenshots {
+				if !redactorOK && isTextArtifact(p) {
+					continue
+				}
+				safeScreenshots = append(safeScreenshots, p)
+			}
+			if len(safeArtifacts) > 0 || len(safeScreenshots) > 0 {
+				if sess.EvidenceExpired {
+					return nil, fmt.Errorf("%w: evidence for session %s expired and was removed", ErrEvidenceExpired, sess.ID)
+				}
+				if err := m.validateAttachSources(sess.ID, safeArtifacts, redactorOK); err != nil {
+					return nil, err
+				}
+				if err := m.validateAttachSources(sess.ID, safeScreenshots, redactorOK); err != nil {
+					return nil, err
+				}
+				if len(safeArtifacts) > 0 {
+					if _, err := m.attachFiles(sess.ID, safeArtifacts, ArtifactKindArtifact, redactor, redactorOK); err != nil {
+						return nil, err
+					}
+				}
+				if len(safeScreenshots) > 0 {
+					if _, err := m.attachFiles(sess.ID, safeScreenshots, ArtifactKindScreenshot, redactor, redactorOK); err != nil {
+						return nil, err
+					}
+				}
+			}
 
-		now := time.Now().UTC()
+			if from == StateRunning {
+				terminateSession(sess, 3*time.Second)
+			}
+			m.removeVolume(sess.ID)
+
+			if outcome != "" {
+				sess.Outcome = outcome
+			} else if sess.Outcome == "" {
+				if from == StateStopped {
+					sess.Outcome = OutcomeFailed
+				} else {
+					sess.Outcome = OutcomeUnknown
+				}
+			}
+			if strings.TrimSpace(opts.Summary) != "" {
+				if redactorOK {
+					sess.Summary = redactor.Text(strings.TrimSpace(opts.Summary))
+				} else {
+					sess.Summary = redact.Placeholder
+				}
+			}
+
+			if sess.ClosedAt == nil {
+				sess.ClosedAt = &now
+			}
+			if !sess.EvidenceExpired {
+				evTTL := overrideEvidenceTTL
+				if evTTL == 0 {
+					evTTL = sessionEvidenceTTL(sess)
+				} else {
+					evSecs := int(math.Ceil(evTTL.Seconds()))
+					if evSecs < 1 {
+						evSecs = 1
+					}
+					sess.EvidenceTTLSeconds = evSecs
+					evMS := evTTL.Milliseconds()
+					if evMS < 1 {
+						evMS = 1
+					}
+					sess.EvidenceTTLMS = evMS
+				}
+				candidateExp := sess.ClosedAt.UTC().Add(evTTL)
+				if sess.EvidenceExpiresAt == nil || candidateExp.Before(*sess.EvidenceExpiresAt) {
+					sess.EvidenceExpiresAt = &candidateExp
+				}
+			}
+		}
+
 		sess.State = StateClosed
 		sess.Slot = 0
 		sess.UpdatedAt = now
-		sess.ClosedAt = &now
-		if strings.TrimSpace(requestID) != "" {
-			sess.CloseRequestID = strings.TrimSpace(requestID)
+		if strings.TrimSpace(opts.RequestID) != "" {
+			sess.CloseRequestID = strings.TrimSpace(opts.RequestID)
 		}
 		saved, err := m.store.saveSession(sess, from)
 		if err != nil {
 			return nil, fmt.Errorf("persist closed session: %w", err)
 		}
 		if saved {
+			sess, err = m.expireEvidenceIfDue(sess)
+			if err != nil {
+				return nil, err
+			}
 			return &CloseResult{Session: sess}, nil
 		}
 		// Another process ended the session meanwhile. Report what it recorded.
@@ -580,7 +802,7 @@ func (m *Manager) reconcileAll() error {
 		return err
 	}
 	for _, sess := range all {
-		if _, err := m.reconcile(sess); err != nil && !errors.Is(err, ErrSessionNotFound) {
+		if _, err := m.reconcile(sess); err != nil && !errors.Is(err, ErrSessionNotFound) && !errors.Is(err, errEvidenceCleanup) {
 			return err
 		}
 	}
@@ -603,19 +825,36 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 		return s, fmt.Errorf("%w: %q was interrupted while starting and has been cleaned up", ErrSessionNotFound, s.ID)
 	}
 	if s.State != StateRunning {
-		return s, nil
+		return m.expireEvidenceIfDue(s)
 	}
 
 	now := time.Now().UTC()
+	var endedAt time.Time
 	switch {
 	case s.ExpiresAt != nil && !now.Before(*s.ExpiresAt):
 		terminateSession(s, 2*time.Second)
 		s.State = StateExpired
-		s.ClosedAt = &now
+		if s.Outcome == "" {
+			s.Outcome = OutcomeExpired
+		}
+		endedAt = s.ExpiresAt.UTC()
+		if endedAt.After(now) {
+			endedAt = now
+		}
+		s.ClosedAt = &endedAt
 	case !isSessionGroupOwned(s):
 		s.State = StateStopped
+		if s.Outcome == "" {
+			s.Outcome = OutcomeFailed
+		}
+		endedAt = now
+		s.ClosedAt = &endedAt
 	default:
 		return s, nil
+	}
+	if s.EvidenceExpiresAt == nil {
+		evExp := endedAt.Add(sessionEvidenceTTL(s))
+		s.EvidenceExpiresAt = &evExp
 	}
 	m.removeVolume(s.ID)
 	s.Slot = 0
@@ -623,6 +862,70 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 	saved, err := m.store.saveSession(s, StateRunning)
 	if err != nil {
 		return s, fmt.Errorf("persist session %s: %w", s.ID, err)
+	}
+	if !saved {
+		latest, err := m.store.getSession(s.ID)
+		if err != nil {
+			return s, err
+		}
+		return m.expireEvidenceIfDue(*latest)
+	}
+	return m.expireEvidenceIfDue(s)
+}
+
+func (m *Manager) expireEvidenceIfDue(s Session) (Session, error) {
+	if s.EvidenceExpired {
+		return s, nil
+	}
+	if s.State != StateClosed && s.State != StateExpired && s.State != StateStopped {
+		return s, nil
+	}
+	now := time.Now().UTC()
+	backfilled := false
+	if s.EvidenceExpiresAt == nil {
+		base := s.UpdatedAt.UTC()
+		if s.ClosedAt != nil && !s.ClosedAt.IsZero() {
+			base = s.ClosedAt.UTC()
+		}
+		if base.IsZero() {
+			base = s.CreatedAt.UTC()
+		}
+		evExp := base.Add(sessionEvidenceTTL(s))
+		s.EvidenceExpiresAt = &evExp
+		backfilled = true
+	}
+	if now.Before(*s.EvidenceExpiresAt) {
+		if backfilled {
+			saved, err := m.store.saveSession(s, s.State)
+			if err != nil {
+				return s, fmt.Errorf("persist evidence deadline %s: %w", s.ID, err)
+			}
+			if !saved {
+				latest, err := m.store.getSession(s.ID)
+				if err != nil {
+					return s, err
+				}
+				return *latest, nil
+			}
+		}
+		return s, nil
+	}
+	// Only mark evidence expired once every file on disk is actually removed,
+	// so transient removal failures are retried on the next access.
+	if err := m.removeEvidence(s.ID); err != nil {
+		return s, fmt.Errorf("%w: remove expired evidence directory %s: %v", errEvidenceCleanup, s.ID, err)
+	}
+	if err := removeFileIfExists(m.logPath(s.ID)); err != nil {
+		return s, fmt.Errorf("%w: remove expired session log %s: %v", errEvidenceCleanup, s.ID, err)
+	}
+	from := s.State
+	s.EvidenceExpired = true
+	s.LogPath = ""
+	s.ArtifactsDir = ""
+	s.UpdatedAt = now
+	saved, err := m.store.saveSession(s, from)
+	if err != nil {
+		return s, fmt.Errorf("persist expired evidence %s: %w", s.ID, err)
 	}
 	if !saved {
 		latest, err := m.store.getSession(s.ID)
@@ -652,25 +955,15 @@ func (m *Manager) checkStart(s Session) (Session, bool, error) {
 // that an interruption here can be recovered too.
 func (m *Manager) discardStart(id string) error {
 	m.removeVolume(id)
-	_ = os.Remove(m.logPath(id))
+	_ = m.removeEvidence(id)
+	_ = removeFileIfExists(m.logPath(id))
 	return m.store.deleteStarting(id)
 }
 
 // removeVolume deletes the volume of a session. The path comes from this state
 // directory and never from the record, which may have been copied from another.
 func (m *Manager) removeVolume(id string) {
-	dir := m.volumePath(id)
-	if os.RemoveAll(dir) == nil {
-		return
-	}
-	// Tools such as the Go module cache leave read-only directories.
-	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
-			_ = os.Chmod(path, 0o700)
-		}
-		return nil
-	})
-	_ = os.RemoveAll(dir)
+	_ = removeDirForce(m.volumePath(id))
 }
 
 func (m *Manager) logPath(id string) string {
@@ -741,10 +1034,40 @@ func resolveTTL(requested time.Duration, p *profile.Profile, policy *sandbox.Pol
 	return ttl, nil
 }
 
+func resolveEvidenceTTL(requested time.Duration, policy *sandbox.Policy) (time.Duration, error) {
+	if requested < 0 || (requested > 0 && requested < time.Millisecond) {
+		return 0, fmt.Errorf("%w: evidence_ttl must be at least 1ms", ErrInvalidOption)
+	}
+	ttl := requested
+	if ttl == 0 && policy != nil && policy.DefaultEvidenceTTLSeconds > 0 {
+		ttl = time.Duration(policy.DefaultEvidenceTTLSeconds) * time.Second
+	}
+	if ttl == 0 {
+		ttl = DefaultEvidenceTTL
+	}
+	if policy != nil && policy.MaxEvidenceTTLSeconds > 0 {
+		maxTTL := time.Duration(policy.MaxEvidenceTTLSeconds) * time.Second
+		if ttl > maxTTL {
+			return 0, fmt.Errorf("%w: requested evidence TTL %s exceeds policy limit %s", sandbox.ErrDenied, ttl, maxTTL)
+		}
+	}
+	return ttl, nil
+}
+
+func sessionEvidenceTTL(sess Session) time.Duration {
+	if sess.EvidenceTTLMS > 0 {
+		return time.Duration(sess.EvidenceTTLMS) * time.Millisecond
+	}
+	if sess.EvidenceTTLSeconds > 0 {
+		return time.Duration(sess.EvidenceTTLSeconds) * time.Second
+	}
+	return DefaultEvidenceTTL
+}
+
 // buildEnv returns the variables of the environment. Those of the caller stay
 // out, because they often hold credentials.
-func buildEnv(p *profile.Profile, port int, overlay, sessionID, volumeDir string, slot int, owner string) []string {
-	env := make([]string, 0, len(p.Env)+7)
+func buildEnv(p *profile.Profile, port int, overlay, sessionID, volumeDir, artifactsDir string, slot int, owner string) []string {
+	env := make([]string, 0, len(p.Env)+8)
 	for k, v := range p.Env {
 		env = append(env, k+"="+v)
 	}
@@ -754,6 +1077,7 @@ func buildEnv(p *profile.Profile, port int, overlay, sessionID, volumeDir string
 		sessionEnv(sessionID),
 		"KOTTOS_PROFILE="+p.Name,
 		"KOTTOS_VOLUME="+volumeDir,
+		"KOTTOS_ARTIFACTS="+artifactsDir,
 		"KOTTOS_SLOT="+strconv.Itoa(slot),
 		"KOTTOS_OWNER="+owner,
 	)
