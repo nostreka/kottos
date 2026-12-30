@@ -416,3 +416,56 @@ func TestCLIThreeParallelProcessesWithTwoSlotsAndReuse(t *testing.T) {
 		_ = exec.Command(kottosBin, "close", fourth.Session.ID, "--state-dir", stateDir).Run()
 	})
 }
+
+func TestCLIVersionAndProtocolCompatibility(t *testing.T) {
+	code, stdout, stderr := runCLI("version", "--request-id", "req-ver-text")
+	if code != 0 {
+		t.Fatalf("version text failed (code=%d): %s", code, stderr)
+	}
+	if !strings.Contains(stdout, "protocol v1") || !strings.Contains(stdout, "profile contract v1") || !strings.Contains(stdout, "github.com/nostreka/kottos") {
+		t.Fatalf("unexpected version text output:\n%s", stdout)
+	}
+
+	code, stdout, stderr = runCLI("version", "--require-protocol", "1", "--request-id", "req-ver-json", "--json")
+	if code != 0 {
+		t.Fatalf("version json failed (code=%d)\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	var okResp jsonEnvelope
+	if err := json.Unmarshal([]byte(stdout), &okResp); err != nil {
+		t.Fatalf("decode version JSON: %v\n%s", err, stdout)
+	}
+	if !okResp.OK || okResp.RequestID != "req-ver-json" || okResp.Build == nil {
+		t.Fatalf("unexpected version response: %+v", okResp)
+	}
+	if okResp.Build.ProtocolVersion != 1 || okResp.Build.ProfileVersion != 1 || okResp.Build.SourceRepo != "github.com/nostreka/kottos" || okResp.Build.Commit == "" {
+		t.Fatalf("unexpected build info: %+v", okResp.Build)
+	}
+
+	// Incompatible protocol in JSON mode.
+	code, stdout, _ = runCLI("version", "--require-protocol", "2", "--request-id", "req-ver-bad", "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for incompatible protocol")
+	}
+	var badResp jsonEnvelope
+	if err := json.Unmarshal([]byte(stdout), &badResp); err != nil {
+		t.Fatalf("decode incompatible protocol JSON: %v\n%s", err, stdout)
+	}
+	if badResp.OK || badResp.RequestID != "req-ver-bad" || badResp.Error == nil || badResp.Error.Code != "incompatible_protocol" {
+		t.Fatalf("unexpected incompatible protocol response: %+v", badResp)
+	}
+
+	// Incompatible protocol in text mode.
+	code, _, stderr = runCLI("version", "--require-protocol", "99", "--request-id", "req-ver-bad-text")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code for incompatible protocol in text mode")
+	}
+	if !strings.Contains(stderr, "incompatible_protocol") {
+		t.Fatalf("expected incompatible_protocol in stderr, got:\n%s", stderr)
+	}
+
+	// Invalid --require-protocol value.
+	code, _, stderr = runCLI("version", "--require-protocol", "abc")
+	if code == 0 || !strings.Contains(stderr, "invalid_arguments") {
+		t.Fatalf("expected invalid_arguments for non-integer --require-protocol, got code=%d stderr=%s", code, stderr)
+	}
+}

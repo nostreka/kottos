@@ -6,6 +6,16 @@ Nostreka Kottos is a standalone tool for running coding agents and CI jobs in
 reproducible environments. The first use case is checking a fix against a
 released application without changing the developer's own installation.
 
+## Install
+
+Prebuilt Linux (`amd64`, `arm64`) releases are published on GitHub Releases with SHA-256 checksums and GitHub build provenance attestations. Install and verify a pinned release:
+
+```sh
+./scripts/install.sh --version v0.1.0 --expected-protocol 1 --verify-attestation require
+```
+
+See [Releases and Distribution](docs/releasing.md) for manual verification, provenance checks, and rollback.
+
 ## Build
 
 Requires Go 1.26 or newer and no private infrastructure. Running environments

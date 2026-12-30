@@ -26,5 +26,6 @@ leaves other sessions intact.
 
 ## Releases
 
-Kottos will use semantic versioning and GitHub Releases. Merging a pull
-request does not publish a release.
+Kottos uses semantic versioning and GitHub Releases published exclusively by
+`.github/workflows/release.yml` on SemVer tags. Merging a pull request does not
+publish a release. See [docs/releasing.md](docs/releasing.md).
