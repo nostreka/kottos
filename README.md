@@ -45,11 +45,22 @@ You can also open an example by profile name from the repository root:
 ./kottos open hello-app --json
 ```
 
-All commands (`open`, `status`, `close`, `evidence`, `version`) support:
+Keep versions of an environment in the local image store and open them by name:
+
+```sh
+./kottos image add ./my-app            # a directory with a kottos.profile.json, prints <name>@<id>
+./kottos image promote my-app@<id>     # latest becomes previous, this one latest
+./kottos open my-app@latest
+./kottos image gc                      # removes images that nothing uses
+```
+
+See [Image store](docs/profile-contract.md#image-store).
+
+All commands (`open`, `status`, `close`, `evidence`, `image`, `version`) support:
 
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; see [Retries and recovery](docs/profile-contract.md#retries-and-recovery))
 - `--json`: machine-readable JSON output for both success and error responses
-- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), redacted session logs, per-session volumes, and post-close evidence bundles
+- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), redacted session logs, per-session volumes, post-close evidence bundles, and the image store
 - `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`, content digest recorded in evidence)
 - `--policy <file>`: what profiles may request on `open` (default: `~/.config/kottos/policy.json`)
 - `--owner <name>`: session owner recorded in SQLite and passed as `KOTTOS_OWNER` (default: current OS user)

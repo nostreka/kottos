@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -55,7 +56,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 	evidence_ttl_ms          INTEGER NOT NULL DEFAULT 0,
 	max_evidence_ttl_seconds INTEGER NOT NULL DEFAULT 0,
 	evidence_expires_at      TEXT NOT NULL DEFAULT '',
-	evidence_expired         INTEGER NOT NULL DEFAULT 0
+	evidence_expired         INTEGER NOT NULL DEFAULT 0,
+	image_id                 TEXT NOT NULL DEFAULT ''
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_slot
 	ON sessions(slot) WHERE slot IS NOT NULL;
@@ -69,11 +71,12 @@ const sessionColumns = `
 	created_at, updated_at, closed_at,
 	kottos_version, profile_sha256, overlay_sha256, artifacts_dir,
 	ready_at, outcome, summary, evidence_ttl_seconds, evidence_ttl_ms, max_evidence_ttl_seconds,
-	evidence_expires_at, evidence_expired
+	evidence_expires_at, evidence_expired, image_id
 `
 
 type store struct {
-	db *sql.DB
+	db        *sql.DB
+	imagesDir string
 }
 
 func openStore(dbPath string) (*store, error) {
@@ -94,7 +97,7 @@ func openStore(dbPath string) (*store, error) {
 				return err
 			}
 		}
-		if _, err := db.Exec(schemaSQL); err != nil {
+		if _, err := db.Exec(schemaSQL + imagesSchemaSQL); err != nil {
 			return err
 		}
 		return migrateSchema(db)
@@ -104,7 +107,7 @@ func openStore(dbPath string) (*store, error) {
 		return nil, fmt.Errorf("initialize sqlite store: %w", err)
 	}
 
-	return &store{db: db}, nil
+	return &store{db: db, imagesDir: filepath.Join(filepath.Dir(dbPath), "images")}, nil
 }
 
 func isSQLiteBusy(err error) bool {
@@ -144,6 +147,29 @@ func (s *store) close() error {
 	return s.db.Close()
 }
 
+// immediate runs fn in a transaction that holds the write lock from the start.
+// It can run fn again when the database is busy.
+func (s *store) immediate(ctx context.Context, fn func(*sql.Conn) error) error {
+	return retryBusy(ctx, func() error {
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			return err
+		}
+		err = fn(conn)
+		if err == nil {
+			_, err = conn.ExecContext(ctx, "COMMIT")
+		}
+		if err != nil {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+		return err
+	})
+}
+
 type reserveResult struct {
 	Session Session
 	Reused  bool
@@ -179,8 +205,10 @@ func (s *store) reserveSlotOnce(ctx context.Context, candidate Session, maxSlots
 	row := conn.QueryRowContext(ctx, "SELECT "+sessionColumns+" FROM sessions WHERE request_id = ?", candidate.RequestID)
 	existing, err := scanSession(row)
 	if err == nil {
+		// A repeated request for name@latest keeps its session after a promotion.
+		sameImageRef := existing.ImageID != "" && candidate.ImageID != "" && existing.ProfileChannel == candidate.ProfileChannel
 		if existing.ProfileName == candidate.ProfileName &&
-			existing.ProfilePath == candidate.ProfilePath &&
+			(existing.ProfilePath == candidate.ProfilePath || sameImageRef) &&
 			existing.Overlay == candidate.Overlay {
 			switch existing.State {
 			case StateRunning:
@@ -193,6 +221,13 @@ func (s *store) reserveSlotOnce(ctx context.Context, candidate Session, maxSlots
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return reserveResult{}, fmt.Errorf("lookup request_id: %w", err)
+	}
+
+	if candidate.ImageID != "" {
+		// A cleanup may have removed the image since it was resolved.
+		if _, err := s.findImage(ctx, conn, candidate.ProfileName, candidate.ImageID); err != nil {
+			return reserveResult{}, err
+		}
 	}
 
 	rows, err := conn.QueryContext(ctx, "SELECT slot FROM sessions WHERE slot IS NOT NULL ORDER BY slot ASC")
@@ -475,7 +510,7 @@ INSERT INTO sessions (
 	created_at, updated_at, closed_at,
 	kottos_version, profile_sha256, overlay_sha256, artifacts_dir,
 	ready_at, outcome, summary, evidence_ttl_seconds, evidence_ttl_ms, max_evidence_ttl_seconds,
-	evidence_expires_at, evidence_expired
+	evidence_expires_at, evidence_expired, image_id
 ) VALUES (
 	?, ?, ?, ?, ?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
@@ -484,7 +519,7 @@ INSERT INTO sessions (
 	?, ?, ?,
 	?, ?, ?, ?,
 	?, ?, ?, ?, ?, ?,
-	?, ?
+	?, ?, ?
 ) ON CONFLICT(id) DO UPDATE SET
 	slot = excluded.slot,
 	state = excluded.state,
@@ -525,7 +560,8 @@ INSERT INTO sessions (
 	evidence_ttl_ms = excluded.evidence_ttl_ms,
 	max_evidence_ttl_seconds = excluded.max_evidence_ttl_seconds,
 	evidence_expires_at = excluded.evidence_expires_at,
-	evidence_expired = excluded.evidence_expired
+	evidence_expired = excluded.evidence_expired,
+	image_id = excluded.image_id
 `,
 		sess.ID, slotVal, string(sess.State), sess.Owner, sess.ProfileName, sess.ProfileVersion, sess.ProfileChannel, sess.ProfilePath,
 		sess.WorkDir, sess.VolumeDir, sess.Network, sess.Overlay, sess.RequestID, sess.CloseRequestID,
@@ -534,7 +570,7 @@ INSERT INTO sessions (
 		sess.CreatedAt.UTC().Format(time.RFC3339Nano), sess.UpdatedAt.UTC().Format(time.RFC3339Nano), closedAt,
 		sess.KottosVersion, sess.ProfileSHA256, sess.OverlaySHA256, sess.ArtifactsDir,
 		readyAt, sess.Outcome, sess.Summary, sess.EvidenceTTLSeconds, sess.EvidenceTTLMS, sess.MaxEvidenceTTLSeconds,
-		evidenceExpiresAt, evidenceExpired,
+		evidenceExpiresAt, evidenceExpired, sess.ImageID,
 	)
 	return err
 }
@@ -582,6 +618,7 @@ func migrateSchema(db *sql.DB) error {
 		{"max_evidence_ttl_seconds", "INTEGER NOT NULL DEFAULT 0"},
 		{"evidence_expires_at", "TEXT NOT NULL DEFAULT ''"},
 		{"evidence_expired", "INTEGER NOT NULL DEFAULT 0"},
+		{"image_id", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range additions {
 		if existing[col.name] {
@@ -623,7 +660,7 @@ func scanSession(row rowScanner) (Session, error) {
 		&createdStr, &updatedStr, &closedStr,
 		&sess.KottosVersion, &sess.ProfileSHA256, &sess.OverlaySHA256, &sess.ArtifactsDir,
 		&readyStr, &sess.Outcome, &sess.Summary, &sess.EvidenceTTLSeconds, &sess.EvidenceTTLMS, &sess.MaxEvidenceTTLSeconds,
-		&evidenceExpiresStr, &evidenceExpiredInt,
+		&evidenceExpiresStr, &evidenceExpiredInt, &sess.ImageID,
 	)
 	if err != nil {
 		return Session{}, err

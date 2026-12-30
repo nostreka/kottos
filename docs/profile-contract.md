@@ -43,7 +43,7 @@ Unknown fields are rejected.
 
 `kottos open` runs the environment in a sandbox. By default it reaches:
 
-- the project directory (the one that holds the profile), with write access,
+- the project directory (the one that holds the profile), with write access unless it is a [stored image](#image-store),
 - a private network with only a loopback interface. Kottos forwards the endpoint to it, and nothing leads out,
 - the executable in `command` and the libraries in `/usr`,
 - an empty temporary home directory.
@@ -142,6 +142,20 @@ An `open` that fails or is interrupted removes its processes, volume, log and sl
 
 Recovery touches only processes that Kottos started for the session, and volumes in its own state directory that belong to a recorded session.
 
+## Image store
+
+The state directory holds a store of images. An image is an immutable copy of a profile directory. Its name is the `name` of the profile and its ID a digest of the content, so a session can always say exactly what it ran.
+
+- `kottos image add <dir>` copies a directory with a `kottos.profile.json` into the store. The same content is stored once and returned with `"reused": true`. Files, directories and symbolic links are copied, and anything else is refused with `invalid_image`. An addition that fails or is interrupted never becomes an image.
+- `kottos image promote <name>@<id>` makes an image `latest` and the former `latest` `previous`, in one step. Promoting the current `latest` changes nothing. With `--if-latest <id>`, or `none` when there was no `latest`, it fails with `channel_changed` if `latest` is another image by now.
+- `kottos image list [<name>]` shows the images with their channels, active sessions and `path`. Treat the files there as read-only.
+- `kottos open <name>@latest`, `<name>@previous` or `<name>@sha256:<digest>` opens an image. The session keeps it when `latest` moves on, and a retry with the same request identifier returns that session. Sessions share the files of an image, so the project directory is read-only for them. Write to `KOTTOS_VOLUME` instead. When the store has no image of that name, `<name>@latest` and `<name>@previous` name a profile in `./examples` or `./profiles` as before.
+- `kottos image gc` removes the images that are neither `latest`, `previous` nor used by an active session. With `--max-bytes <n>` it removes the oldest of them only until the store takes at most `n` bytes. Images in use stay even when they exceed it, and the result then has `"over_budget": true`. It also removes what interrupted additions and cleanups left behind.
+
+Nothing is removed on its own. An image that is only added is unused, so promote it or open a session on it before the next `gc`. Evidence of a closed session stays complete when its image is removed.
+
+`gc` reports `freed_bytes`, the measured change of free space on the file system. It can differ from the `bytes` of the removed images. Where the file system shares blocks between copies, they are freed only with the last copy. Other programs writing to the same disk change it too.
+
 ## Evidence and retention
 
 Each running session collects execution evidence without leaking secrets:
@@ -154,7 +168,7 @@ Each running session collects execution evidence without leaking secrets:
 
 ## CLI Output Contract
 
-All commands (`open`, `status`, `close`, `evidence`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
+All commands (`open`, `status`, `close`, `evidence`, `image`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
 
 Success envelope for single-session commands (`open`, `close`):
 
@@ -184,6 +198,8 @@ Success envelope for `status --json` (always includes `"sessions"`, returning `[
 }
 ```
 
+`image add` and `image promote` return `"image"`, `image list` returns `"images"`, and `image gc` returns `"gc"` with `removed`, `kept`, `leftovers`, `store_bytes`, `over_budget`, `freed_bytes`, `free_bytes_before` and `free_bytes_after`.
+
 Error envelope (with non-zero exit status):
 
 ```json
@@ -198,6 +214,6 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
 
 `kottos version [--require-protocol <n>] [--json]` reports build and source identity (`version`, `commit`, `build_date`, `source_repo`, `protocol_version`, `profile_version`, `go_version`, `os`, `arch`). When `--require-protocol` does not match the binary's `protocol_version`, it exits non-zero with `incompatible_protocol`.

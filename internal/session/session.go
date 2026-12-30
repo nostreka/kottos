@@ -65,6 +65,7 @@ type Session struct {
 	ProfileVersion    int                `json:"profile_version"`
 	ProfileChannel    string             `json:"profile_channel,omitempty"`
 	ProfilePath       string             `json:"profile_path"`
+	ImageID           string             `json:"image_id,omitempty"`
 	WorkDir           string             `json:"work_dir,omitempty"`
 	VolumeDir         string             `json:"volume_dir,omitempty"`
 	Network           string             `json:"network,omitempty"`
@@ -101,6 +102,8 @@ type Session struct {
 // OpenOptions configures Manager.Open.
 type OpenOptions struct {
 	Profile *profile.Profile
+	// Image is the stored image that holds Profile, as ResolveImage returned it.
+	Image *Image
 	// Policy is what the operator allows. Nil allows only the defaults.
 	Policy        *sandbox.Policy
 	Overlay       string
@@ -151,7 +154,7 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
-	for _, sub := range []string{"sessions", "volumes", "evidence"} {
+	for _, sub := range []string{"sessions", "volumes", "evidence", "images"} {
 		if err := os.MkdirAll(filepath.Join(absDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create state directory: %w", err)
 		}
@@ -294,14 +297,29 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		return nil, err
 	}
 
+	imageID := ""
+	if opts.Image != nil {
+		imageID = opts.Image.ID
+	} else if real, err := filepath.EvalSymlinks(opts.Profile.SourcePath); err == nil && withinDir(real, m.store.imagesDir) {
+		return nil, fmt.Errorf("%w: %s is in the image store, open it as <name>@<channel or id>", sandbox.ErrDenied, opts.Profile.SourcePath)
+	}
+
 	// Refuse boundary violations before creating any directory or reserving a slot.
 	plan, err := sandbox.NewPlan(sandbox.Request{
 		Profile:  opts.Profile,
 		Policy:   opts.Policy,
 		Overlay:  overlayAbs,
 		StateDir: m.StateDir,
+		// Every session of an image shares its files.
+		ReadOnlyProject: opts.Image != nil,
 	})
 	if err != nil {
+		if opts.Image != nil {
+			// Say so when a cleanup has removed the image since it was resolved.
+			if _, _, gone := m.ResolveImage(ctx, opts.Image.Name+"@"+imageID); gone != nil {
+				return nil, gone
+			}
+		}
 		return nil, err
 	}
 
@@ -358,6 +376,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		ProfileVersion:        opts.Profile.Version,
 		ProfileChannel:        opts.Profile.Channel,
 		ProfilePath:           opts.Profile.SourcePath,
+		ImageID:               imageID,
 		WorkDir:               opts.Profile.ResolvedWorkdir,
 		VolumeDir:             volumeDir,
 		Network:               plan.Network(),
@@ -410,6 +429,12 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	if err := plan.AddArtifacts(artifactsDir); err != nil {
 		releaseReservation()
 		return nil, err
+	}
+	if opts.Image != nil {
+		if err := copyFile(opts.Profile.SourcePath, m.evidenceProfilePath(sessionID), 0o600); err != nil {
+			releaseReservation()
+			return nil, fmt.Errorf("%w: keep profile for evidence: %v", ErrStartFailed, err)
+		}
 	}
 	secretLiterals := redact.ExtractSensitiveEnv(opts.Profile.Env)
 	plan.SetRedactSecrets(secretLiterals)

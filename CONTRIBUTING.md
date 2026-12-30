@@ -20,6 +20,9 @@ go vet ./...
 go build ./...
 ```
 
+Set `KOTTOS_TEST_FS` to a directory on a file system that nothing else uses to
+also compare the space that `kottos image gc` reports with the real free space.
+
 For changes to the environment lifecycle, exercise cancellation, cleanup
 and failure as well as successful runs. Verify that closing one environment
 leaves other sessions intact.
