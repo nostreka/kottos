@@ -17,7 +17,11 @@ import (
 )
 
 const (
-	initPath = "/run/kottos/init"
+	// InitPath and StatusOption are arguments of bwrap by which the processes of
+	// an environment can be told from those of earlier versions.
+	InitPath     = "/run/kottos/init"
+	StatusOption = "--json-status-fd"
+
 	homePath = "/tmp/home"
 )
 
@@ -136,7 +140,7 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 		_ = listener.Close()
 	}
 	// bwrap closes the descriptor for its status before it runs anything.
-	command = append(command, "--args", "3", "--json-status-fd", strconv.Itoa(3+len(cmd.ExtraFiles)), "--", initPath, initArg)
+	command = append(command, "--args", "3", StatusOption, strconv.Itoa(3+len(cmd.ExtraFiles)), "--", InitPath, initArg)
 	cmd.Args = command
 	cmd.ExtraFiles = append(cmd.ExtraFiles, statusW)
 	if err := cmd.Start(); err != nil {
@@ -229,7 +233,7 @@ func (plan *Plan) bwrapArgs(self string, env []string) []string {
 		}
 	}
 
-	args = append(args, "--ro-bind", self, initPath)
+	args = append(args, "--ro-bind", self, InitPath)
 	for _, dir := range append(hidden, "/") {
 		args = append(args, "--remount-ro", dir)
 	}

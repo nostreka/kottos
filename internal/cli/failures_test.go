@@ -357,7 +357,22 @@ func TestStopLetsCommandFinish(t *testing.T) {
 			tr.mustRun("close", s.ID, "--evidence-ttl", "900ms")
 		}},
 		"killed supervisor": {"60s", "1", func(_ *trial, s *session.Session) { _ = syscall.Kill(s.PID, syscall.SIGKILL) }},
-		"lease":             {"3s", "1", func(*trial, *session.Session) {}},
+		"close after the supervisor was killed": {"60s", "2", func(tr *trial, s *session.Session) {
+			_ = syscall.Kill(s.PID, syscall.SIGKILL)
+			waitForFile(tr.t, filepath.Join(s.ArtifactsDir, "signals"))
+			tr.mustRun("close", s.ID)
+		}},
+		"parallel closes": {"60s", "2", func(tr *trial, s *session.Session) {
+			var wg sync.WaitGroup
+			for i := range 3 {
+				wg.Go(func() {
+					time.Sleep(time.Duration(i) * 300 * time.Millisecond)
+					_ = tr.command("close", s.ID).Run()
+				})
+			}
+			wg.Wait()
+		}},
+		"lease": {"3s", "1", func(*trial, *session.Session) {}},
 		"close just before the lease ends": {"4s", "2", func(tr *trial, s *session.Session) {
 			time.Sleep(time.Until(s.ExpiresAt.Add(-700 * time.Millisecond)))
 			tr.mustRun("close", s.ID)

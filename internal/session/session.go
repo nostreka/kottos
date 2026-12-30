@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -485,7 +486,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 
 	// cleanup returns the end of the log, which is complete once all is stopped.
 	cleanup := func() string {
-		terminateProcessGroup(pgid, 2*time.Second)
+		stopEnvironment(pgid)
 		select {
 		case <-waitDone:
 		case <-time.After(1 * time.Second):
@@ -746,7 +747,7 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 			}
 
 			if from == StateRunning {
-				terminateSession(sess, sandbox.StopGrace)
+				terminateSession(sess)
 				// Evidence is kept from the end of the environment on.
 				now = time.Now().UTC()
 			}
@@ -873,11 +874,7 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 	var endedAt time.Time
 	switch {
 	case s.ExpiresAt != nil && !now.Before(*s.ExpiresAt):
-		// The environment stops itself then. Let it finish before using force.
-		for deadline := s.ExpiresAt.Add(sandbox.StopGrace + 500*time.Millisecond); time.Now().Before(deadline) && isSessionGroupOwned(s); {
-			time.Sleep(50 * time.Millisecond)
-		}
-		terminateSession(s, 2*time.Second)
+		terminateSession(s)
 		s.State = StateExpired
 		if s.Outcome == "" {
 			s.Outcome = OutcomeExpired
@@ -1322,7 +1319,7 @@ func procHasEnv(pid int, exactEntry string) bool {
 }
 
 // terminateSession stops the environment of a running session.
-func terminateSession(sess Session, grace time.Duration) {
+func terminateSession(sess Session) {
 	if !isSessionGroupOwned(sess) {
 		return
 	}
@@ -1330,7 +1327,7 @@ func terminateSession(sess Session, grace time.Duration) {
 	if pgid <= 0 {
 		pgid = sess.PID
 	}
-	terminateProcessGroup(pgid, grace)
+	stopEnvironment(pgid)
 }
 
 // terminateAbandoned stops the environment of an abandoned start, whose process
@@ -1359,7 +1356,7 @@ func (m *Manager) terminateAbandoned(sess Session) {
 			continue
 		}
 		if pgid, err := strconv.Atoi(fields[2]); err == nil {
-			terminateProcessGroup(pgid, 2*time.Second)
+			stopEnvironment(pgid)
 		}
 	}
 }
@@ -1374,11 +1371,57 @@ func procWritesTo(pid int, file fs.FileInfo) bool {
 	return false
 }
 
+// stopEnvironment ends the environment whose supervising process leads the
+// group pgid. Only the first process inside signals the command, because it knows
+// whether a lease, a lost supervisor or another close has already done so.
+func stopEnvironment(pgid int) {
+	// The first process needs a moment to notice.
+	grace := sandbox.StopGrace + 500*time.Millisecond
+	if pgid <= 0 || !stopsWithSupervisor(pgid) {
+		terminateProcessGroup(pgid, grace)
+		return
+	}
+	// While the group exists, no other process can get this PID.
+	_ = syscall.Kill(pgid, syscall.SIGKILL)
+	killGroupAfter(pgid, grace)
+}
+
+// stopsWithSupervisor reports whether an environment ends when its supervisor
+// does. Those that v0.2.0 and older started do not. They keep a bwrap process
+// without a status descriptor in the group.
+func stopsWithSupervisor(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if _, pgrp, ok := readProcStat(pid); !ok || pgrp != pgid {
+			continue
+		}
+		data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		args := strings.Split(string(data), "\x00")
+		if slices.Contains(args, sandbox.InitPath) && slices.Contains(args, "--args") && !slices.Contains(args, sandbox.StatusOption) {
+			return false
+		}
+	}
+	return true
+}
+
+// terminateProcessGroup asks every process of a group to end, and kills those
+// that are left after grace.
 func terminateProcessGroup(pgid int, grace time.Duration) {
 	if pgid <= 0 {
 		return
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	killGroupAfter(pgid, grace)
+}
+
+func killGroupAfter(pgid int, grace time.Duration) {
 	deadline := time.Now().Add(grace)
 	for time.Now().Before(deadline) {
 		if !isProcessGroupAlive(pgid) {

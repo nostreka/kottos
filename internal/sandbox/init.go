@@ -174,7 +174,7 @@ func runInit() (int, error) {
 			// The command is in the same process group and got the signal too.
 			stop(128 + int(syscall.SIGTERM))
 		case <-orphaned:
-			// A signal to the group ends bwrap as well. Do not repeat it,
+			// Somebody who signals the group ends bwrap as well. Do not repeat it,
 			// because many programs take a second one as an order to give up.
 			select {
 			case <-terminated:
