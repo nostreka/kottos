@@ -678,14 +678,21 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 				}
 				safeArtifacts = append(safeArtifacts, p)
 			}
-			if len(safeArtifacts) > 0 || len(opts.Screenshots) > 0 {
+			var safeScreenshots []string
+			for _, p := range opts.Screenshots {
+				if !redactorOK && isTextArtifact(p) {
+					continue
+				}
+				safeScreenshots = append(safeScreenshots, p)
+			}
+			if len(safeArtifacts) > 0 || len(safeScreenshots) > 0 {
 				if sess.EvidenceExpired {
 					return nil, fmt.Errorf("%w: evidence for session %s expired and was removed", ErrEvidenceExpired, sess.ID)
 				}
-				if err := m.validateAttachSources(sess.ID, safeArtifacts); err != nil {
+				if err := m.validateAttachSources(sess.ID, safeArtifacts, redactorOK); err != nil {
 					return nil, err
 				}
-				if err := m.validateAttachSources(sess.ID, opts.Screenshots); err != nil {
+				if err := m.validateAttachSources(sess.ID, safeScreenshots, redactorOK); err != nil {
 					return nil, err
 				}
 				if len(safeArtifacts) > 0 {
@@ -693,8 +700,8 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 						return nil, err
 					}
 				}
-				if len(opts.Screenshots) > 0 {
-					if _, err := m.attachFiles(sess.ID, opts.Screenshots, ArtifactKindScreenshot, redactor, redactorOK); err != nil {
+				if len(safeScreenshots) > 0 {
+					if _, err := m.attachFiles(sess.ID, safeScreenshots, ArtifactKindScreenshot, redactor, redactorOK); err != nil {
 						return nil, err
 					}
 				}

@@ -1284,6 +1284,55 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 						t.Fatalf("tar.gz entry leaked secret: %s", name)
 					}
 				}
+
+				// Rejected .log and missing .png with secret in path must NOT leak the secret in error text.
+				badLog := filepath.Join(t.TempDir(), "trace-"+secretMarker+".log")
+				if err := os.WriteFile(badLog, []byte("bare "+secretMarker+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				_, err = mgr.AddArtifacts(openRes.Session.ID, []string{badLog}, ArtifactKindArtifact)
+				if !errors.Is(err, ErrRedactionUnavailable) {
+					t.Fatalf("expected ErrRedactionUnavailable, got %v", err)
+				}
+				if strings.Contains(err.Error(), secretMarker) {
+					t.Fatalf("redaction_unavailable error leaked secret path: %v", err)
+				}
+
+				missingPNG := filepath.Join(t.TempDir(), "missing-"+secretMarker+".png")
+				_, err = mgr.AddArtifacts(openRes.Session.ID, []string{missingPNG}, ArtifactKindScreenshot)
+				if !errors.Is(err, ErrInvalidArtifact) {
+					t.Fatalf("expected ErrInvalidArtifact for missing png, got %v", err)
+				}
+				if strings.Contains(err.Error(), secretMarker) {
+					t.Fatalf("missing png error leaked secret path: %v", err)
+				}
+
+				// close --screenshot trace.txt with bare secret must still stop session and omit the text file.
+				traceTxt := filepath.Join(t.TempDir(), "trace.txt")
+				if err := os.WriteFile(traceTxt, []byte("secret: "+secretMarker+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				closeRes, err := mgr.CloseWithOptions(openRes.Session.ID, CloseOptions{
+					RequestID:   "req-close-txt-shot-" + mode,
+					Screenshots: []string{traceTxt},
+				})
+				if err != nil || closeRes.Session.State != StateClosed {
+					t.Fatalf("close with text screenshot failed: err=%v res=%+v", err, closeRes)
+				}
+				afterCloseDir := filepath.Join(t.TempDir(), "after-close")
+				afterRes, err := mgr.ExportEvidence(openRes.Session.ID, afterCloseDir)
+				if err != nil {
+					t.Fatalf("ExportEvidence after close: %v", err)
+				}
+				if afterRes.Report.ArtifactsCount != 3 {
+					t.Fatalf("expected text screenshot to be omitted (still 3 artifacts), got %d: %+v", afterRes.Report.ArtifactsCount, afterRes.Report.Artifacts)
+				}
+				for _, a := range afterRes.Report.Artifacts {
+					b, rerr := os.ReadFile(filepath.Join(afterCloseDir, "artifacts", filepath.FromSlash(a.Path)))
+					if rerr == nil && strings.Contains(string(b), secretMarker) {
+						t.Fatalf("exported artifact %s leaked secret content!", a.Path)
+					}
+				}
 			})
 		}
 	})

@@ -212,7 +212,7 @@ func (m *Manager) AddArtifacts(id string, paths []string, kind string) ([]Artifa
 	if !redactorOK {
 		for _, p := range paths {
 			if isTextArtifact(p) {
-				return nil, fmt.Errorf("%w: cannot attach text log %s", ErrRedactionUnavailable, p)
+				return nil, fmt.Errorf("%w: cannot attach text log artifact", ErrRedactionUnavailable)
 			}
 		}
 	}
@@ -495,56 +495,75 @@ func (m *Manager) matchSandboxRoot(id, abs string) (sandboxRoot, rel string, ok 
 // StateDir or intermediate symlinked subdirectory), it opens the remaining
 // relative path through os.Root with O_NONBLOCK and verifies on the open
 // descriptor that it is a regular file, eliminating TOCTOU races.
-func (m *Manager) openSourceFile(id, path string) (*os.File, error) {
+func artifactAttachError(redactorOK bool, path string, cause error, detail string) error {
+	if !redactorOK {
+		switch {
+		case errors.Is(cause, os.ErrNotExist):
+			return fmt.Errorf("%w: artifact file not found", ErrInvalidArtifact)
+		case errors.Is(cause, os.ErrPermission):
+			return fmt.Errorf("%w: artifact file permission denied", ErrInvalidArtifact)
+		case detail != "":
+			return fmt.Errorf("%w: %s", ErrInvalidArtifact, detail)
+		default:
+			return fmt.Errorf("%w: artifact could not be read", ErrInvalidArtifact)
+		}
+	}
+	if detail != "" {
+		return fmt.Errorf("%w: %s %s", ErrInvalidArtifact, path, detail)
+	}
+	return fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, cause)
+}
+
+func (m *Manager) openSourceFile(id, path string, redactorOK bool) (*os.File, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, err)
+		return nil, artifactAttachError(redactorOK, path, err, "")
 	}
 
 	if sandboxRoot, rel, ok := m.matchSandboxRoot(id, abs); ok {
 		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
-			return nil, fmt.Errorf("%w: %s resolves outside session directory", ErrInvalidArtifact, path)
+			return nil, artifactAttachError(redactorOK, path, nil, "resolves outside session directory")
 		}
 		srcRoot, err := os.OpenRoot(sandboxRoot)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, err)
+			return nil, artifactAttachError(redactorOK, path, err, "")
 		}
 		f, err := srcRoot.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		_ = srcRoot.Close()
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, err)
+			return nil, artifactAttachError(redactorOK, path, err, "")
 		}
 		info, err := f.Stat()
 		if err != nil {
 			_ = f.Close()
-			return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, err)
+			return nil, artifactAttachError(redactorOK, path, err, "")
 		}
 		if !info.Mode().IsRegular() {
 			_ = f.Close()
-			return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidArtifact, path)
+			return nil, artifactAttachError(redactorOK, path, nil, "is not a regular file")
 		}
 		return f, nil
 	}
 
 	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, err)
+		return nil, artifactAttachError(redactorOK, path, err, "")
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("%w: %s: %v", ErrInvalidArtifact, path, err)
+		return nil, artifactAttachError(redactorOK, path, err, "")
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidArtifact, path)
+		return nil, artifactAttachError(redactorOK, path, nil, "is not a regular file")
 	}
 	return f, nil
 }
 
-func (m *Manager) validateAttachSources(id string, paths []string) error {
+func (m *Manager) validateAttachSources(id string, paths []string, redactorOK bool) error {
 	for _, p := range paths {
-		f, err := m.openSourceFile(id, p)
+		f, err := m.openSourceFile(id, p, redactorOK)
 		if err != nil {
 			return err
 		}
@@ -567,7 +586,10 @@ func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *
 	defer closeSources()
 
 	for _, p := range paths {
-		f, err := m.openSourceFile(id, p)
+		if !redactorOK && isTextArtifact(p) {
+			return nil, fmt.Errorf("%w: cannot attach text log artifact", ErrRedactionUnavailable)
+		}
+		f, err := m.openSourceFile(id, p, redactorOK)
 		if err != nil {
 			return nil, err
 		}
@@ -604,7 +626,7 @@ func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *
 	for i, src := range paths {
 		name := filepath.Base(src)
 		if name == "" || name == "." || name == ".." {
-			return nil, fmt.Errorf("%w: invalid filename %q", ErrInvalidArtifact, src)
+			return nil, artifactAttachError(redactorOK, src, nil, "invalid filename")
 		}
 		if redactorOK {
 			if redactor != nil && redactor.Text(name) != name {
@@ -622,15 +644,24 @@ func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *
 		}
 		rel, outFile, err := createUniqueInRoot(root, subDir, name)
 		if err != nil {
+			if !redactorOK {
+				return nil, fmt.Errorf("%w: could not create artifact file", ErrInvalidArtifact)
+			}
 			return nil, fmt.Errorf("create artifact %s: %w", src, err)
 		}
 		if err := copyReaderToWriter(sources[i], src, outFile, redactor); err != nil {
 			_ = outFile.Close()
 			_ = root.Remove(rel)
+			if !redactorOK {
+				return nil, fmt.Errorf("%w: could not copy artifact file", ErrInvalidArtifact)
+			}
 			return nil, fmt.Errorf("copy artifact %s: %w", src, err)
 		}
 		if err := outFile.Close(); err != nil {
 			_ = root.Remove(rel)
+			if !redactorOK {
+				return nil, fmt.Errorf("%w: could not finalize artifact file", ErrInvalidArtifact)
+			}
 			return nil, fmt.Errorf("close artifact %s: %w", src, err)
 		}
 		art, ok, err := statArtifactInRoot(root, rel, rel, redactor)
