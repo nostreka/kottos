@@ -79,6 +79,7 @@ type ProfileEvidence struct {
 	Channel string `json:"channel,omitempty"`
 	Path    string `json:"path"`
 	SHA256  string `json:"sha256,omitempty"`
+	ImageID string `json:"image_id,omitempty"`
 }
 
 // OverlayEvidence identifies the overlay input attached to the session.
@@ -286,7 +287,11 @@ func (m *Manager) sessionRedactor(sess Session) (*redact.Redactor, bool) {
 	if strings.TrimSpace(sess.ProfilePath) == "" || strings.TrimSpace(sess.ProfileSHA256) == "" {
 		return redact.New(), false
 	}
-	data, err := os.ReadFile(sess.ProfilePath)
+	path := sess.ProfilePath
+	if sess.ImageID != "" {
+		path = m.evidenceProfilePath(sess.ID)
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return redact.New(), false
 	}
@@ -396,6 +401,7 @@ func buildEvidenceReportFromData(sess Session, redactor *redact.Redactor, redact
 			Channel: sess.ProfileChannel,
 			Path:    sess.ProfilePath,
 			SHA256:  sess.ProfileSHA256,
+			ImageID: sess.ImageID,
 		},
 		Overlay: overlay,
 		Timings: TimingsEvidence{
@@ -1157,6 +1163,12 @@ func (m *Manager) evidenceDir(id string) string {
 
 func (m *Manager) artifactsPath(id string) string {
 	return filepath.Join(m.evidenceDir(id), "artifacts")
+}
+
+// evidenceProfilePath is the copy of an image's profile. Evidence can outlive the
+// image, and redaction needs the profile.
+func (m *Manager) evidenceProfilePath(id string) string {
+	return filepath.Join(m.evidenceDir(id), "profile.json")
 }
 
 func (m *Manager) removeEvidence(id string) error {

@@ -47,6 +47,9 @@ type jsonEnvelope struct {
 	Logs          *string                 `json:"logs,omitempty"`
 	Artifacts     []session.ArtifactInfo  `json:"artifacts,omitempty"`
 	Export        *session.ExportResult   `json:"export,omitempty"`
+	Image         *session.Image          `json:"image,omitempty"`
+	Images        *[]session.Image        `json:"images,omitempty"`
+	GC            *session.ImageGCResult  `json:"gc,omitempty"`
 	Error         *jsonError              `json:"error,omitempty"`
 }
 
@@ -66,6 +69,8 @@ type parsedFlags struct {
 	Screenshots []string
 	Kind        string
 	Out         string
+	MaxBytes    string
+	IfLatest    string
 	All         bool
 	Help        bool
 	Args        []string
@@ -125,8 +130,11 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 	case "evidence":
 		return runEvidence(flags, reqID, streams)
 
+	case "image":
+		return runImage(ctx, flags, reqID, streams)
+
 	default:
-		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, evidence, version, or help)", cmd))
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, evidence, image, version, or help)", cmd))
 	}
 }
 
@@ -162,12 +170,6 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 		maxSlots = n
 	}
 
-	searchDirs := defaultProfileSearchDirs()
-	p, err := profile.Resolve(flags.Args[0], searchDirs)
-	if err != nil {
-		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
-	}
-
 	policy, err := sandbox.LoadPolicy(flags.Policy)
 	if err != nil {
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
@@ -179,8 +181,17 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 	}
 	defer mgr.CloseStore()
 
+	img, p, err := mgr.ResolveImage(ctx, flags.Args[0])
+	if err == nil && img == nil {
+		p, err = profile.Resolve(flags.Args[0], defaultProfileSearchDirs())
+	}
+	if err != nil {
+		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
+	}
+
 	res, err := mgr.Open(ctx, session.OpenOptions{
 		Profile:       p,
+		Image:         img,
 		Policy:        policy,
 		Overlay:       flags.Overlay,
 		RequestID:     reqID,
@@ -623,6 +634,20 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Out = v
 				i = next
+			case "--max-bytes":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.MaxBytes = v
+				i = next
+			case "--if-latest":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.IfLatest = v
+				i = next
 			default:
 				return cmd, flags, fmt.Errorf("unknown flag %q", name)
 			}
@@ -672,6 +697,12 @@ func errorCode(err error) string {
 		return "invalid_profile"
 	case errors.Is(err, profile.ErrNotFound):
 		return "profile_not_found"
+	case errors.Is(err, session.ErrImageNotFound):
+		return "image_not_found"
+	case errors.Is(err, session.ErrInvalidImage):
+		return "invalid_image"
+	case errors.Is(err, session.ErrChannelChanged):
+		return "channel_changed"
 	case errors.Is(err, session.ErrSessionNotFound):
 		return "session_not_found"
 	case errors.Is(err, session.ErrEvidenceExpired):
@@ -821,11 +852,16 @@ Usage:
   kottos evidence logs <session-id> [--request-id <id>] [--state-dir <dir>] [--json]
   kottos evidence add <session-id> <file>... [--kind artifact|screenshot] [--request-id <id>] [--state-dir <dir>] [--json]
   kottos evidence export <session-id> --out <dir-or-tar.gz> [--request-id <id>] [--state-dir <dir>] [--json]
+  kottos image add <dir> [--state-dir <dir>] [--json]
+  kottos image promote <name>@<id> [--if-latest <id>|none] [--state-dir <dir>] [--json]
+  kottos image list [<name>] [--state-dir <dir>] [--json]
+  kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
   kottos version [--json]
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,
   or a profile name/reference (e.g. hello-app or hello-app@local) resolved from ./examples or ./profiles.
+  <name>@latest, <name>@previous and <name>@sha256:<digest> open an image from the store.
 
 Permissions:
   An environment reaches only its project directory and a private loopback

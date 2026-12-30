@@ -29,13 +29,22 @@ jobs:
       - name: Prepare the sandbox
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy bubblewrap
+          sudo apt-get install -qy bubblewrap xfsprogs
           # Ubuntu restricts unprivileged user namespaces by default.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           sudo loginctl enable-linger "$USER"
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           mkdir -p ~/.config/kottos
           printf '{"version": 1, "tool_dirs": ["%s"]}\n' "$(go env GOROOT)" > ~/.config/kottos/policy.json
+      - name: Prepare a file system for measuring freed space
+        run: |
+          # XFS shares blocks between copies and returns those of deleted files late.
+          truncate -s 1G "$RUNNER_TEMP/quiet.img"
+          mkfs.xfs -q "$RUNNER_TEMP/quiet.img"
+          sudo mkdir /mnt/quiet
+          sudo mount -o loop "$RUNNER_TEMP/quiet.img" /mnt/quiet
+          sudo chown "$USER" /mnt/quiet
+          echo "KOTTOS_TEST_FS=/mnt/quiet" >> "$GITHUB_ENV"
       - name: Test, vet and build
         if: hashFiles('go.mod') != ''
         run: |

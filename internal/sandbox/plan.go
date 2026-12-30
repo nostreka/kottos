@@ -20,6 +20,8 @@ type Request struct {
 	Overlay string
 	// StateDir holds Kottos records and must stay out of the environment's reach.
 	StateDir string
+	// ReadOnlyProject withholds write access to the project directory.
+	ReadOnlyProject bool
 }
 
 // Plan is the access an environment gets. Everything else stays out of reach.
@@ -62,7 +64,7 @@ func NewPlan(req Request) (*Plan, error) {
 	if err := checkImplicitGrant(projectDir); err != nil {
 		return nil, fmt.Errorf("%w: project directory: %v", ErrDenied, err)
 	}
-	plan.addMount(projectDir, true)
+	plan.addMount(projectDir, !req.ReadOnlyProject)
 
 	if req.Overlay != "" {
 		overlay, err := realPath(req.Overlay)
