@@ -467,7 +467,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	plan.SetDeadline(expiresAt)
 
 	env := buildEnv(opts.Profile, port, overlayAbs, sessionID, volumeDir, artifactsDir, slot, owner)
-	cmd, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
+	started, err := plan.Start(env, sessionEnv(sessionID), listener, logFile)
 	if err != nil {
 		_ = logFile.Close()
 		releaseReservation()
@@ -478,14 +478,10 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	}
 	_ = logFile.Close()
 
-	pid := cmd.Process.Pid
+	pid, waitDone := started.PID, started.Ended
 	pgid := pid
 	bootID := readBootID()
 	startTicks, _, _ := readProcStat(pid)
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
 
 	cleanup := func() {
 		terminateProcessGroup(pgid, 2*time.Second)
@@ -519,7 +515,14 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 			return nil, fmt.Errorf("%w: %v", ErrStartFailed, err)
 		}
 	} else {
-		// Brief grace window to catch immediate startup failures.
+		// Brief grace window to catch immediate startup failures. Preparing the
+		// sandbox takes longer on a busy machine and does not count.
+		grace := make(chan struct{})
+		go func() {
+			<-started.Started
+			time.Sleep(150 * time.Millisecond)
+			close(grace)
+		}()
 		select {
 		case err := <-waitDone:
 			tail := logRedactor.Text(readLogTail(logPath, 512))
@@ -534,7 +537,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		case <-ctx.Done():
 			cleanup()
 			return nil, fmt.Errorf("open canceled and cleaned up: %w", ctx.Err())
-		case <-time.After(150 * time.Millisecond):
+		case <-grace:
 		}
 		endpoint = fmt.Sprintf("http://127.0.0.1:%d", port)
 	}
@@ -743,6 +746,8 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 
 			if from == StateRunning {
 				terminateSession(sess, 3*time.Second)
+				// Evidence is kept from the end of the environment on.
+				now = time.Now().UTC()
 			}
 			m.removeVolume(sess.ID)
 

@@ -107,22 +107,7 @@ func newTestHost(t *testing.T, sshdOptions ...string) *testHost {
 	}
 	realSSH, _ := exec.LookPath("ssh")
 
-	hostTestBinaries.once.Do(func() {
-		b := &hostTestBinaries
-		if b.dir, b.err = os.MkdirTemp("", "kottos-test-"); b.err != nil {
-			return
-		}
-		for pkg, name := range map[string]string{"../../cmd/kottos": "bin/kottos", "testdata/echo": "echo"} {
-			build := exec.Command("go", "build", "-o", filepath.Join(b.dir, name), ".")
-			build.Dir = pkg
-			if out, err := build.CombinedOutput(); err != nil {
-				b.err = fmt.Errorf("build %s: %v\n%s", pkg, err, out)
-			}
-		}
-	})
-	if hostTestBinaries.err != nil {
-		t.Fatal(hostTestBinaries.err)
-	}
+	buildTestBinaries(t)
 	h := &testHost{t: t, dir: t.TempDir(), stateDir: t.TempDir(), local: t.TempDir()}
 	h.kottos = filepath.Join(hostTestBinaries.dir, "bin", "kottos")
 	for _, key := range []string{"host-key", "user-key"} {
@@ -196,6 +181,27 @@ exec '%s' -F '%s' "$@"
 		return strings.Contains(string(data), "Server listening")
 	})
 	return h
+}
+
+// buildTestBinaries builds kottos and the echo application once.
+func buildTestBinaries(t *testing.T) {
+	t.Helper()
+	hostTestBinaries.once.Do(func() {
+		b := &hostTestBinaries
+		if b.dir, b.err = os.MkdirTemp("", "kottos-test-"); b.err != nil {
+			return
+		}
+		for pkg, name := range map[string]string{"../../cmd/kottos": "bin/kottos", "testdata/echo": "echo"} {
+			build := exec.Command("go", "build", "-o", filepath.Join(b.dir, name), ".")
+			build.Dir = pkg
+			if out, err := build.CombinedOutput(); err != nil {
+				b.err = fmt.Errorf("build %s: %v\n%s", pkg, err, out)
+			}
+		}
+	})
+	if hostTestBinaries.err != nil {
+		t.Fatal(hostTestBinaries.err)
+	}
 }
 
 func testBinary(t *testing.T) string {
@@ -680,6 +686,34 @@ func TestHostParallelRetriesAndExpiry(t *testing.T) {
 		}
 		h.mustRun("close", id)
 		h.expectNothingLeft(id)
+	}
+}
+
+// The caller loses its connection during the start and never comes back.
+func TestHostAbandonedByCaller(t *testing.T) {
+	h := newTestHost(t)
+	id := h.mustRun("image", "add", h.image("slow", "sleep 2; exec ./echo")).Image.ID
+	overlay := filepath.Dir(h.write("overlay/message.txt", 0o644, "abandoned"))
+	client := h.command("open", "slow@"+id, "--overlay", overlay, "--request-id", "req-gone", "--ttl", "6s")
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.waitUntil("the session to start", func() bool { return len(h.hostSessions()) == 1 })
+	s := h.hostSessions()[0]
+	_ = client.Process.Kill()
+	h.killSSH(" open ")
+	_ = client.Wait()
+
+	// Asking for the state would clean up, so look only at the processes.
+	tag := "KOTTOS_SESSION_ID=" + s.ID
+	if len(processesWithEnv(t, tag)) == 0 {
+		t.Fatal("the environment did not survive the lost connection")
+	}
+	h.waitUntil("the lease to end", func() bool { return len(processesWithEnv(t, tag)) == 0 })
+	h.waitUntil("the session to expire", func() bool { return h.onHost("status", s.ID).Session.State == session.StateExpired })
+	h.expectNothingLeft(s.ID)
+	if got := h.mustRun("evidence", s.ID).Evidence; got.Outcome != session.OutcomeExpired || got.ArtifactsCount == 0 {
+		t.Fatalf("unexpected evidence: %+v", got)
 	}
 }
 

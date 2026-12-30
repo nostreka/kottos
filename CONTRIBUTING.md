@@ -27,6 +27,14 @@ The tests of `--host` start their own sshd as the current user on a loopback
 port and need `sshd`, `bwrap` and `nsenter`. They are skipped when one is
 missing. Set `KOTTOS_TEST_SSH=require` to make them fail instead, as CI does.
 
+`internal/cli/failures_test.go` runs parallel copies with different data, kills
+the caller and the parts of an environment, and lets leases run out. It uses
+only synthetic projects and state directories of its own:
+
+```sh
+go test ./internal/cli -run 'TestParallelCopies|TestKilled|TestLease|TestStop|TestHost' -v
+```
+
 For changes to the environment lifecycle, exercise cancellation, cleanup
 and failure as well as successful runs. Verify that closing one environment
 leaves other sessions intact.

@@ -140,6 +140,10 @@ An `open` that fails or is interrupted removes its processes, volume, log and sl
 
 `close` can be repeated. Once a session has ended, it succeeds with `"already_closed": true`. While another process is still opening the session, `close` fails with `session_starting`.
 
+An environment ends itself when its lease (`expires_at`) is over, even if nobody runs `kottos` then. This includes processes that the command started in the background and left behind when it exited with status 0. Until then the endpoint keeps serving them. An environment also ends when the process that supervises it on the host, or its own first process, is killed. When it ends, by `close`, by its lease or because its supervisor is gone, the command gets one `SIGTERM` and up to 3 seconds to finish.
+
+Kottos runs no background service. The volume, the slot and expired evidence of an environment that ended by itself are removed by the next `open`, `status` or `close` on the same state directory. On a machine that can be idle for long, run `kottos status` from a timer.
+
 Recovery touches only processes that Kottos started for the session, and volumes in its own state directory that belong to a recorded session.
 
 ## Image store

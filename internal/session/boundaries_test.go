@@ -277,11 +277,11 @@ func TestNetwork(t *testing.T) {
 
 // The listener lives in the host network, so holding it would be a way out.
 func TestHostListenerStaysOutOfReach(t *testing.T) {
-	p := newProject(t, "for d in /proc/[0-9]*; do for f in $d/fd/*; do t=$(readlink $f) && echo $d $t >> fds; done; done")
-	p.profile.Permissions.Tools = append(p.profile.Permissions.Tools, "readlink")
+	p := newProject(t, "sleep 30 & echo /proc/$! > other; for d in /proc/[0-9]*; do for f in $d/fd/*; do t=$(readlink $f) && echo $d $t >> fds; done; done; kill $!")
+	p.profile.Permissions.Tools = append(p.profile.Permissions.Tools, "readlink", "sleep")
 	p.run(t, nil)
 	got := p.read("fds")
-	if !strings.Contains(got, "/proc/1 ") {
+	if other := p.read("other"); other == "" || !strings.Contains(got, other+" ") {
 		t.Fatalf("probe did not see other processes:\n%s", got)
 	}
 	if strings.Contains(got, "socket:") {
