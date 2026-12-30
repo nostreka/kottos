@@ -245,6 +245,7 @@ func (m *Manager) ResolveImage(ctx context.Context, target string) (*Image, *pro
 		return nil, nil, nil
 	}
 	var img *Image
+	var p *profile.Profile
 	err := m.store.immediate(ctx, func(conn *sql.Conn) error {
 		all, err := m.store.listImages(ctx, conn)
 		if err != nil {
@@ -257,8 +258,11 @@ func (m *Manager) ResolveImage(ctx context.Context, target string) (*Image, *pro
 			}
 			known = true
 			if i.ID == channel || slices.Contains(i.Channels, channel) {
+				// A cleanup deletes files only after their record, so they are
+				// still complete here.
 				img = &i
-				return nil
+				p, err = profile.LoadFile(filepath.Join(i.Path, profile.DefaultFilename))
+				return err
 			}
 		}
 		if known {
@@ -267,10 +271,6 @@ func (m *Manager) ResolveImage(ctx context.Context, target string) (*Image, *pro
 		return nil
 	})
 	if err != nil || img == nil {
-		return nil, nil, err
-	}
-	p, err := profile.LoadFile(filepath.Join(img.Path, profile.DefaultFilename))
-	if err != nil {
 		return nil, nil, err
 	}
 	p.Channel = channel

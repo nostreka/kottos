@@ -341,7 +341,7 @@ func TestImageGCDuringOpen(t *testing.T) {
 			t.Fatalf("GCImages: %v", gcErr)
 		}
 		if openErr != nil {
-			// The cleanup won. The profile can vanish before the reservation.
+			// The cleanup won.
 			if !errors.Is(openErr, ErrImageNotFound) {
 				t.Fatalf("open: %v", openErr)
 			}

@@ -314,6 +314,12 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		ReadOnlyProject: opts.Image != nil,
 	})
 	if err != nil {
+		if opts.Image != nil {
+			// Say so when a cleanup has removed the image since it was resolved.
+			if _, _, gone := m.ResolveImage(ctx, opts.Image.Name+"@"+imageID); gone != nil {
+				return nil, gone
+			}
+		}
 		return nil, err
 	}
 
