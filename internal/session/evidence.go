@@ -252,8 +252,7 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 		return nil, err
 	}
 
-	lower := strings.ToLower(absOut)
-	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
+	if IsArchivePath(absOut) {
 		files, totalBytes, report, err := m.exportTarGz(*sess, absOut, []byte(logText), entries, redactor, redactorOK)
 		if err != nil {
 			return nil, err
@@ -278,6 +277,12 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 		TotalBytes: totalBytes,
 		Report:     *report,
 	}, nil
+}
+
+// IsArchivePath reports whether an export to path is an archive or a directory.
+func IsArchivePath(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz")
 }
 
 // sessionRedactor reads the profile file once, verifies its SHA-256 against

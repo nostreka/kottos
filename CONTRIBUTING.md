@@ -23,6 +23,10 @@ go build ./...
 Set `KOTTOS_TEST_FS` to a directory on a file system that nothing else uses to
 also compare the space that `kottos image gc` reports with the real free space.
 
+The tests of `--host` start their own sshd as the current user on a loopback
+port and need `sshd`, `bwrap` and `nsenter`. They are skipped when one is
+missing. Set `KOTTOS_TEST_SSH=require` to make them fail instead, as CI does.
+
 For changes to the environment lifecycle, exercise cancellation, cleanup
 and failure as well as successful runs. Verify that closing one environment
 leaves other sessions intact.

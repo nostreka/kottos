@@ -29,7 +29,7 @@ jobs:
       - name: Prepare the sandbox
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy bubblewrap xfsprogs
+          sudo apt-get install -qy bubblewrap openssh-client openssh-server util-linux xfsprogs
           # Ubuntu restricts unprivileged user namespaces by default.
           sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
           sudo loginctl enable-linger "$USER"
@@ -47,6 +47,8 @@ jobs:
           echo "KOTTOS_TEST_FS=/mnt/quiet" >> "$GITHUB_ENV"
       - name: Test, vet and build
         if: hashFiles('go.mod') != ''
+        env:
+          KOTTOS_TEST_SSH: require
         run: |
           go test -v ./...
           go vet ./...

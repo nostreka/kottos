@@ -101,7 +101,7 @@ func (m *Manager) AddImage(ctx context.Context, src string) (img *Image, reused 
 		return nil, false, err
 	}
 
-	dir, lock, err := m.newImageDir(ctx)
+	dir, lock, err := m.newLockedDir(ctx, m.store.imagesDir, "img")
 	if err != nil {
 		return nil, false, err
 	}
@@ -156,14 +156,14 @@ func (m *Manager) AddImage(ctx context.Context, src string) (img *Image, reused 
 	return img, reused, nil
 }
 
-// newImageDir creates and locks an empty directory. Both happen under the write
-// lock of the database, so a cleanup never sees the directory unlocked.
-func (m *Manager) newImageDir(ctx context.Context) (string, *os.File, error) {
-	dir, err := NewID("img", 8)
+// newLockedDir creates and locks an empty directory in parent. Both happen under
+// the write lock of the database, so a cleanup never sees the directory unlocked.
+func (m *Manager) newLockedDir(ctx context.Context, parent, prefix string) (string, *os.File, error) {
+	dir, err := NewID(prefix, 8)
 	if err != nil {
 		return "", nil, err
 	}
-	path := filepath.Join(m.store.imagesDir, dir)
+	path := filepath.Join(parent, dir)
 	var lock *os.File
 	err = m.store.immediate(ctx, func(*sql.Conn) error {
 		if err := os.MkdirAll(path, 0o700); err != nil {
@@ -179,7 +179,7 @@ func (m *Manager) newImageDir(ctx context.Context) (string, *os.File, error) {
 			_ = lock.Close()
 		}
 		_ = os.Remove(path)
-		return "", nil, fmt.Errorf("create image directory: %w", err)
+		return "", nil, fmt.Errorf("create directory in store: %w", err)
 	}
 	return dir, lock, nil
 }
@@ -322,7 +322,14 @@ func (m *Manager) GCImages(ctx context.Context, maxBytes int64) (*ImageGCResult,
 	}
 	res.OverBudget = maxBytes > 0 && res.StoreBytes > maxBytes
 
-	removed, err := m.removeUnrecordedImageDirs(ctx)
+	removed, err := m.removeUnusedDirs(ctx, m.store.imagesDir, "img_", func(ctx context.Context, conn *sql.Conn) ([]string, error) {
+		images, err := m.store.listImages(ctx, conn)
+		recorded := make([]string, len(images))
+		for i, img := range images {
+			recorded[i] = img.Path
+		}
+		return recorded, err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("remove unused images: %w", err)
 	}
@@ -339,9 +346,9 @@ func (m *Manager) GCImages(ctx context.Context, maxBytes int64) (*ImageGCResult,
 	return res, nil
 }
 
-// removeUnrecordedImageDirs deletes store directories without a record, except
-// those that an addition is still filling.
-func (m *Manager) removeUnrecordedImageDirs(ctx context.Context) ([]string, error) {
+// removeUnusedDirs deletes the directories in parent that newLockedDir created
+// with prefix, except those that listUsed returns or a process still holds.
+func (m *Manager) removeUnusedDirs(ctx context.Context, parent, prefix string, listUsed func(context.Context, *sql.Conn) ([]string, error)) ([]string, error) {
 	locks := map[string]*os.File{}
 	defer func() {
 		for _, lock := range locks {
@@ -349,18 +356,17 @@ func (m *Manager) removeUnrecordedImageDirs(ctx context.Context) ([]string, erro
 		}
 	}()
 	err := m.store.immediate(ctx, func(conn *sql.Conn) error {
-		images, err := m.store.listImages(ctx, conn)
+		used, err := listUsed(ctx, conn)
 		if err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(m.store.imagesDir)
+		entries, err := os.ReadDir(parent)
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
-			dir := filepath.Join(m.store.imagesDir, e.Name())
-			if !e.IsDir() || !strings.HasPrefix(e.Name(), "img_") || locks[dir] != nil ||
-				slices.ContainsFunc(images, func(i Image) bool { return i.Path == dir }) {
+			dir := filepath.Join(parent, e.Name())
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) || locks[dir] != nil || slices.Contains(used, dir) {
 				continue
 			}
 			lock, err := lockDir(dir)

@@ -74,26 +74,24 @@ func runImage(ctx context.Context, flags parsedFlags, reqID string, streams IO) 
 	if err != nil {
 		return fail(errorCode(err), err)
 	}
-	if flags.JSON {
-		return writeJSON(streams.Out, env)
-	}
+	return writeResult(streams, flags.JSON, env)
+}
 
+func printImageResult(w io.Writer, env jsonEnvelope) {
 	switch {
 	case env.Image != nil:
-		printImages(streams.Out, []session.Image{*env.Image}, "")
+		printImages(w, []session.Image{*env.Image}, "")
 	case env.Images != nil:
-		printImages(streams.Out, *env.Images, "")
+		printImages(w, *env.Images, "")
 	case env.GC != nil:
-		printImages(streams.Out, env.GC.Removed, "removed")
-		fmt.Fprintf(streams.Out, "removed:     %d images, %d leftovers\n", len(env.GC.Removed), env.GC.Leftovers)
-		fmt.Fprintf(streams.Out, "freed_bytes: %d\n", env.GC.FreedBytes)
-		fmt.Fprintf(streams.Out, "store_bytes: %d in %d images\n", env.GC.StoreBytes, len(env.GC.Kept))
+		printImages(w, env.GC.Removed, "removed")
+		fmt.Fprintf(w, "removed:     %d images, %d leftovers\n", len(env.GC.Removed), env.GC.Leftovers)
+		fmt.Fprintf(w, "freed_bytes: %d\n", env.GC.FreedBytes)
+		fmt.Fprintf(w, "store_bytes: %d in %d images\n", env.GC.StoreBytes, len(env.GC.Kept))
 		if env.GC.OverBudget {
-			fmt.Fprintf(streams.Out, "The remaining images are in use, latest or previous, and exceed --max-bytes.\n")
+			fmt.Fprintf(w, "The remaining images are in use, latest or previous, and exceed --max-bytes.\n")
 		}
 	}
-	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
-	return 0
 }
 
 // printImages writes one line per image. An empty status shows what uses it.

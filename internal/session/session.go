@@ -97,6 +97,9 @@ type Session struct {
 	MaxEvidenceTTLSeconds int                `json:"max_evidence_ttl_seconds,omitempty"`
 	EvidenceExpiresAt     *time.Time         `json:"evidence_expires_at,omitempty"`
 	EvidenceExpired       bool               `json:"evidence_expired,omitempty"`
+	// Host and Tunnel are set for a session on another machine and never stored.
+	Host   string `json:"host,omitempty"`
+	Tunnel string `json:"tunnel,omitempty"`
 }
 
 // OpenOptions configures Manager.Open.
@@ -113,6 +116,8 @@ type OpenOptions struct {
 	MaxSlots      int
 	EvidenceTTL   time.Duration
 	KottosVersion string
+	// PreferredPort is used for the endpoint when it is free.
+	PreferredPort int
 }
 
 // CloseOptions configures Manager.CloseWithOptions.
@@ -154,7 +159,7 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
-	for _, sub := range []string{"sessions", "volumes", "evidence", "images"} {
+	for _, sub := range []string{"sessions", "volumes", "evidence", "images", "uploads"} {
 		if err := os.MkdirAll(filepath.Join(absDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create state directory: %w", err)
 		}
@@ -440,7 +445,10 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	plan.SetRedactSecrets(secretLiterals)
 	logRedactor := redact.New(secretLiterals...)
 
-	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: opts.PreferredPort})
+	if err != nil && opts.PreferredPort != 0 {
+		listener, err = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	}
 	if err != nil {
 		releaseReservation()
 		return nil, fmt.Errorf("%w: allocate port: %v", ErrStartFailed, err)
@@ -616,6 +624,7 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 	if err != nil {
 		return nil, err
 	}
+	defer m.removeUnusedUploads()
 
 	for {
 		stored, err := m.store.getSession(id)
@@ -822,6 +831,7 @@ func (m *Manager) reserve(ctx context.Context, candidate Session, maxSlots int) 
 }
 
 func (m *Manager) reconcileAll() error {
+	defer m.removeUnusedUploads()
 	all, err := m.store.listSessions()
 	if err != nil {
 		return err
@@ -895,6 +905,7 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 		}
 		return m.expireEvidenceIfDue(*latest)
 	}
+	m.removeUnusedUploads()
 	return m.expireEvidenceIfDue(s)
 }
 
@@ -982,6 +993,7 @@ func (m *Manager) discardStart(id string) error {
 	m.removeVolume(id)
 	_ = m.removeEvidence(id)
 	_ = removeFileIfExists(m.logPath(id))
+	defer m.removeUnusedUploads()
 	return m.store.deleteStarting(id)
 }
 

@@ -9,14 +9,15 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
 
 	"github.com/nostreka/kottos/internal/buildinfo"
 	"github.com/nostreka/kottos/internal/profile"
+	"github.com/nostreka/kottos/internal/remote"
 	"github.com/nostreka/kottos/internal/sandbox"
 	"github.com/nostreka/kottos/internal/session"
 )
@@ -26,6 +27,7 @@ var Version = "dev"
 
 // IO groups standard streams for testability.
 type IO struct {
+	In  io.Reader
 	Out io.Writer
 	Err io.Writer
 }
@@ -39,6 +41,7 @@ type jsonEnvelope struct {
 	OK            bool                    `json:"ok"`
 	RequestID     string                  `json:"request_id,omitempty"`
 	Command       string                  `json:"command,omitempty"`
+	Host          string                  `json:"host,omitempty"`
 	Version       string                  `json:"version,omitempty"`
 	Build         *buildinfo.Info         `json:"build,omitempty"`
 	Reused        bool                    `json:"reused,omitempty"`
@@ -76,7 +79,11 @@ type parsedFlags struct {
 	All             bool
 	Help            bool
 	RequireProtocol string
-	Args            []string
+	Host            string
+	// Files and Port are set only by another kottos.
+	Files bool
+	Port  string
+	Args  []string
 }
 
 // Run executes the kottos CLI with OS signal handling and returns the process exit code.
@@ -88,6 +95,9 @@ func Run(args []string, streams IO) int {
 
 // RunContext executes the kottos CLI under ctx and returns the process exit code.
 func RunContext(ctx context.Context, args []string, streams IO) int {
+	if streams.In == nil {
+		streams.In = os.Stdin
+	}
 	if streams.Out == nil {
 		streams.Out = os.Stdout
 	}
@@ -107,8 +117,25 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 	}
 
 	reqID := ensureRequestID(flags.RequestID)
+	if cmd == remote.Command {
+		return serveHost(ctx, flags, reqID, streams)
+	}
+	host := flags.Host
+	if host == "" && cmd != "version" {
+		// Installers ask a binary for its own version, whatever the environment.
+		host = os.Getenv(hostEnv)
+	}
+	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image"}, cmd) {
+		return runOnHost(ctx, host, cmd, flags, reqID, streams)
+	}
+	return runCommand(ctx, cmd, flags, reqID, streams)
+}
 
+func runCommand(ctx context.Context, cmd string, flags parsedFlags, reqID string, streams IO) int {
 	switch cmd {
+	case "connect":
+		return writeError(streams, flags.JSON, cmd, reqID, "invalid_arguments", fmt.Errorf("connect needs --host or %s", hostEnv))
+
 	case "version":
 		return runVersion(flags, reqID, streams)
 
@@ -128,7 +155,7 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 		return runImage(ctx, flags, reqID, streams)
 
 	default:
-		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, status, close, evidence, image, version, or help)", cmd))
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, version, or help)", cmd))
 	}
 }
 
@@ -156,18 +183,13 @@ func runVersion(flags parsedFlags, reqID string, streams IO) int {
 	}
 
 	info := currentBuildInfo()
-	if flags.JSON {
-		return writeJSON(streams.Out, jsonEnvelope{
-			OK:        true,
-			RequestID: reqID,
-			Command:   "version",
-			Version:   info.Version,
-			Build:     &info,
-		})
-	}
-	fmt.Fprintf(streams.Out, "kottos %s (commit %s, protocol v%d, profile contract v%d, source %s)\n",
-		info.Version, info.Commit, info.ProtocolVersion, info.ProfileVersion, info.SourceRepo)
-	return 0
+	return writeResult(streams, flags.JSON, jsonEnvelope{
+		OK:        true,
+		RequestID: reqID,
+		Command:   "version",
+		Version:   info.Version,
+		Build:     &info,
+	})
 }
 
 func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
@@ -221,7 +243,15 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
 	}
 
+	port := 0
+	if flags.Port != "" {
+		if port, err = strconv.Atoi(flags.Port); err != nil || port < 1 || port > 65535 {
+			return writeError(streams, flags.JSON, "open", reqID, "invalid_arguments", fmt.Errorf("invalid port %q", flags.Port))
+		}
+	}
+
 	res, err := mgr.Open(ctx, session.OpenOptions{
+		PreferredPort: port,
 		Profile:       p,
 		Image:         img,
 		Policy:        policy,
@@ -237,51 +267,13 @@ func runOpen(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 		return writeError(streams, flags.JSON, "open", reqID, errorCode(err), err)
 	}
 
-	if flags.JSON {
-		return writeJSON(streams.Out, jsonEnvelope{
-			OK:        true,
-			RequestID: reqID,
-			Command:   "open",
-			Reused:    res.Reused,
-			Session:   &res.Session,
-		})
-	}
-
-	statusNote := "opened"
-	if res.Reused {
-		statusNote = "reused"
-	}
-	fmt.Fprintf(streams.Out, "session:    %s (%s)\n", res.Session.ID, statusNote)
-	fmt.Fprintf(streams.Out, "state:      %s\n", res.Session.State)
-	if res.Session.Slot > 0 {
-		fmt.Fprintf(streams.Out, "slot:       %d\n", res.Session.Slot)
-	}
-	if res.Session.Owner != "" {
-		fmt.Fprintf(streams.Out, "owner:      %s\n", res.Session.Owner)
-	}
-	fmt.Fprintf(streams.Out, "profile:    %s (v%d)\n", formatProfileRef(res.Session), res.Session.ProfileVersion)
-	if res.Session.Endpoint != "" {
-		fmt.Fprintf(streams.Out, "endpoint:   %s\n", res.Session.Endpoint)
-	}
-	if res.Session.Network != "" {
-		fmt.Fprintf(streams.Out, "network:    %s\n", res.Session.Network)
-	}
-	if res.Session.VolumeDir != "" {
-		fmt.Fprintf(streams.Out, "volume:     %s\n", res.Session.VolumeDir)
-	}
-	if res.Session.ArtifactsDir != "" {
-		fmt.Fprintf(streams.Out, "artifacts:  %s\n", res.Session.ArtifactsDir)
-	}
-	if res.Session.Overlay != "" {
-		fmt.Fprintf(streams.Out, "overlay:    %s\n", res.Session.Overlay)
-	}
-	if res.Session.ExpiresAt != nil {
-		fmt.Fprintf(streams.Out, "expires_at: %s\n", res.Session.ExpiresAt.UTC().Format(time.RFC3339))
-	}
-	fmt.Fprintf(streams.Out, "pid:        %d\n", res.Session.PID)
-	fmt.Fprintf(streams.Out, "log:        %s\n", res.Session.LogPath)
-	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
-	return 0
+	return writeResult(streams, flags.JSON, jsonEnvelope{
+		OK:        true,
+		RequestID: reqID,
+		Command:   "open",
+		Reused:    res.Reused,
+		Session:   &res.Session,
+	})
 }
 
 func runStatus(flags parsedFlags, reqID string, streams IO) int {
@@ -300,18 +292,13 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 		if err != nil {
 			return writeError(streams, flags.JSON, "status", reqID, errorCode(err), err)
 		}
-		if flags.JSON {
-			list := []session.Session{*sess}
-			return writeJSON(streams.Out, jsonEnvelope{
-				OK:        true,
-				RequestID: reqID,
-				Command:   "status",
-				Session:   sess,
-				Sessions:  &list,
-			})
-		}
-		printSessionDetail(streams.Out, *sess, reqID)
-		return 0
+		return writeResult(streams, flags.JSON, jsonEnvelope{
+			OK:        true,
+			RequestID: reqID,
+			Command:   "status",
+			Session:   sess,
+			Sessions:  &[]session.Session{*sess},
+		})
 	}
 
 	sessions, err := mgr.List(flags.All)
@@ -319,36 +306,15 @@ func runStatus(flags parsedFlags, reqID string, streams IO) int {
 		return writeError(streams, flags.JSON, "status", reqID, "state_error", err)
 	}
 
-	if flags.JSON {
-		if sessions == nil {
-			sessions = []session.Session{}
-		}
-		return writeJSON(streams.Out, jsonEnvelope{
-			OK:        true,
-			RequestID: reqID,
-			Command:   "status",
-			Sessions:  &sessions,
-		})
+	if sessions == nil {
+		sessions = []session.Session{}
 	}
-
-	if len(sessions) == 0 {
-		fmt.Fprintf(streams.Out, "No active sessions. (request_id: %s)\n", reqID)
-		return 0
-	}
-
-	tw := tabwriter.NewWriter(streams.Out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SESSION\tSLOT\tSTATE\tOWNER\tPROFILE\tENDPOINT\tPID\tREQUEST_ID")
-	for _, s := range sessions {
-		slotStr := "-"
-		if s.Slot > 0 {
-			slotStr = strconv.Itoa(s.Slot)
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
-			s.ID, slotStr, s.State, s.Owner, formatProfileRef(s), s.Endpoint, s.PID, s.RequestID)
-	}
-	_ = tw.Flush()
-	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
-	return 0
+	return writeResult(streams, flags.JSON, jsonEnvelope{
+		OK:        true,
+		RequestID: reqID,
+		Command:   "status",
+		Sessions:  &sessions,
+	})
 }
 
 func runClose(flags parsedFlags, reqID string, streams IO) int {
@@ -393,30 +359,13 @@ func runClose(flags parsedFlags, reqID string, streams IO) int {
 		return writeError(streams, flags.JSON, "close", reqID, errorCode(err), err)
 	}
 
-	if flags.JSON {
-		return writeJSON(streams.Out, jsonEnvelope{
-			OK:            true,
-			RequestID:     reqID,
-			Command:       "close",
-			AlreadyClosed: res.AlreadyClosed,
-			Session:       &res.Session,
-		})
-	}
-
-	note := "closed"
-	if res.AlreadyClosed {
-		note = "already closed"
-	}
-	fmt.Fprintf(streams.Out, "session:    %s (%s)\n", res.Session.ID, note)
-	fmt.Fprintf(streams.Out, "state:      %s\n", res.Session.State)
-	if res.Session.Outcome != "" {
-		fmt.Fprintf(streams.Out, "outcome:    %s\n", res.Session.Outcome)
-	}
-	if res.Session.EvidenceExpiresAt != nil && !res.Session.EvidenceExpired {
-		fmt.Fprintf(streams.Out, "evidence_until: %s\n", res.Session.EvidenceExpiresAt.UTC().Format(time.RFC3339))
-	}
-	fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
-	return 0
+	return writeResult(streams, flags.JSON, jsonEnvelope{
+		OK:            true,
+		RequestID:     reqID,
+		Command:       "close",
+		AlreadyClosed: res.AlreadyClosed,
+		Session:       &res.Session,
+	})
 }
 
 func runEvidence(flags parsedFlags, reqID string, streams IO) int {
@@ -440,93 +389,38 @@ func runEvidence(flags parsedFlags, reqID string, streams IO) int {
 	}
 	defer mgr.CloseStore()
 
+	env := jsonEnvelope{OK: true, RequestID: reqID, Command: "evidence"}
 	switch sub {
 	case "show":
 		if len(rest) != 1 {
 			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence [show] <session-id> [--state-dir <dir>] [--json]"))
 		}
-		report, err := mgr.Evidence(rest[0])
-		if err != nil {
-			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
-		}
-		if flags.JSON {
-			return writeJSON(streams.Out, jsonEnvelope{
-				OK:        true,
-				RequestID: reqID,
-				Command:   "evidence",
-				Evidence:  report,
-			})
-		}
-		printEvidenceReport(streams.Out, *report, reqID)
-		return 0
+		env.Evidence, err = mgr.Evidence(rest[0])
 
 	case "logs":
 		if len(rest) != 1 {
 			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence logs <session-id> [--state-dir <dir>] [--json]"))
 		}
-		logText, err := mgr.EvidenceLogs(rest[0])
-		if err != nil {
-			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
-		}
-		if flags.JSON {
-			return writeJSON(streams.Out, jsonEnvelope{
-				OK:        true,
-				RequestID: reqID,
-				Command:   "evidence",
-				Logs:      &logText,
-			})
-		}
-		fmt.Fprint(streams.Out, logText)
-		if logText != "" && !strings.HasSuffix(logText, "\n") {
-			fmt.Fprintln(streams.Out)
-		}
-		return 0
+		var logText string
+		logText, err = mgr.EvidenceLogs(rest[0])
+		env.Logs = &logText
 
 	case "add":
 		if len(rest) < 2 {
 			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence add <session-id> <file>... [--kind artifact|screenshot] [--state-dir <dir>] [--json]"))
 		}
-		added, err := mgr.AddArtifacts(rest[0], rest[1:], flags.Kind)
-		if err != nil {
-			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
-		}
-		if flags.JSON {
-			return writeJSON(streams.Out, jsonEnvelope{
-				OK:        true,
-				RequestID: reqID,
-				Command:   "evidence",
-				Artifacts: added,
-			})
-		}
-		for _, a := range added {
-			fmt.Fprintf(streams.Out, "added %s: %s (%d bytes, sha256=%s)\n", a.Kind, a.Path, a.SizeBytes, a.SHA256)
-		}
-		fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
-		return 0
+		env.Artifacts, err = mgr.AddArtifacts(rest[0], rest[1:], flags.Kind)
 
 	case "export":
 		if len(rest) != 1 || strings.TrimSpace(flags.Out) == "" {
 			return writeError(streams, flags.JSON, "evidence", reqID, "invalid_arguments", errors.New("usage: kottos evidence export <session-id> --out <dir-or-tar.gz> [--state-dir <dir>] [--json]"))
 		}
-		res, err := mgr.ExportEvidence(rest[0], flags.Out)
-		if err != nil {
-			return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
-		}
-		if flags.JSON {
-			return writeJSON(streams.Out, jsonEnvelope{
-				OK:        true,
-				RequestID: reqID,
-				Command:   "evidence",
-				Export:    res,
-			})
-		}
-		fmt.Fprintf(streams.Out, "exported:   %s (%s)\n", res.OutputPath, res.Format)
-		fmt.Fprintf(streams.Out, "files:      %d (%d bytes)\n", res.FilesCount, res.TotalBytes)
-		fmt.Fprintf(streams.Out, "session:    %s (%s, outcome=%s)\n", res.Report.SessionID, res.Report.State, res.Report.Outcome)
-		fmt.Fprintf(streams.Out, "request_id: %s\n", reqID)
-		return 0
+		env.Export, err = mgr.ExportEvidence(rest[0], flags.Out)
 	}
-	return 1
+	if err != nil {
+		return writeError(streams, flags.JSON, "evidence", reqID, errorCode(err), err)
+	}
+	return writeResult(streams, flags.JSON, env)
 }
 
 func openManager(stateDir string) (*session.Manager, error) {
@@ -564,6 +458,30 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 			switch name {
 			case "--json":
 				flags.JSON = true
+			case "--host":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				if v == "" {
+					return cmd, flags, errors.New("flag --host requires a value")
+				}
+				flags.Host = v
+				i = next
+			case "--files", "--port":
+				if cmd != remote.Command {
+					return cmd, flags, fmt.Errorf("unknown flag %q", name)
+				}
+				if name == "--files" {
+					flags.Files = true
+					continue
+				}
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Port = v
+				i = next
 			case "--all", "-a":
 				flags.All = true
 			case "--help", "-h":
@@ -730,6 +648,16 @@ func ensureRequestID(provided string) string {
 
 func errorCode(err error) string {
 	switch {
+	case errors.Is(err, remote.ErrInvalidHost), errors.Is(err, remote.ErrUnsafeArchive):
+		return "invalid_arguments"
+	case errors.Is(err, remote.ErrConnection):
+		return "connection_failed"
+	case errors.Is(err, remote.ErrUnavailable):
+		return "remote_unavailable"
+	case errors.Is(err, remote.ErrPortUnavailable):
+		return "port_unavailable"
+	case errors.Is(err, remote.ErrForwardingRefused):
+		return "forwarding_refused"
 	case errors.Is(err, buildinfo.ErrIncompatibleProtocol):
 		return "incompatible_protocol"
 	case errors.Is(err, profile.ErrUnsupportedVersion):
@@ -790,96 +718,23 @@ func writeJSON(w io.Writer, env jsonEnvelope) int {
 }
 
 func writeError(streams IO, asJSON bool, cmd, reqID, code string, err error) int {
+	return writeFailure(streams, asJSON, jsonEnvelope{
+		RequestID: reqID,
+		Command:   cmd,
+		Error:     &jsonError{Code: code, Message: err.Error()},
+	})
+}
+
+func writeFailure(streams IO, asJSON bool, env jsonEnvelope) int {
 	if asJSON {
-		return writeJSON(streams.Out, jsonEnvelope{
-			OK:        false,
-			RequestID: reqID,
-			Command:   cmd,
-			Error: &jsonError{
-				Code:    code,
-				Message: err.Error(),
-			},
-		})
+		return writeJSON(streams.Out, env)
 	}
-	fmt.Fprintf(streams.Err, "error [%s]: %v (request_id: %s)\n", code, err, reqID)
+	where := ""
+	if env.Host != "" {
+		where = ", host: " + env.Host
+	}
+	fmt.Fprintf(streams.Err, "error [%s]: %s (request_id: %s%s)\n", env.Error.Code, env.Error.Message, env.RequestID, where)
 	return 1
-}
-
-func formatProfileRef(s session.Session) string {
-	if s.ProfileChannel != "" {
-		return s.ProfileName + "@" + s.ProfileChannel
-	}
-	return s.ProfileName
-}
-
-func printSessionDetail(w io.Writer, s session.Session, reqID string) {
-	fmt.Fprintf(w, "session:    %s\n", s.ID)
-	fmt.Fprintf(w, "state:      %s\n", s.State)
-	if s.Slot > 0 {
-		fmt.Fprintf(w, "slot:       %d\n", s.Slot)
-	}
-	if s.Owner != "" {
-		fmt.Fprintf(w, "owner:      %s\n", s.Owner)
-	}
-	fmt.Fprintf(w, "profile:    %s (v%d)\n", formatProfileRef(s), s.ProfileVersion)
-	if s.Endpoint != "" {
-		fmt.Fprintf(w, "endpoint:   %s\n", s.Endpoint)
-	}
-	if s.Network != "" {
-		fmt.Fprintf(w, "network:    %s\n", s.Network)
-	}
-	if s.VolumeDir != "" {
-		fmt.Fprintf(w, "volume:     %s\n", s.VolumeDir)
-	}
-	if s.ArtifactsDir != "" {
-		fmt.Fprintf(w, "artifacts:  %s\n", s.ArtifactsDir)
-	}
-	if s.Outcome != "" {
-		fmt.Fprintf(w, "outcome:    %s\n", s.Outcome)
-	}
-	if s.EvidenceExpiresAt != nil && !s.EvidenceExpired {
-		fmt.Fprintf(w, "evidence_until: %s\n", s.EvidenceExpiresAt.UTC().Format(time.RFC3339))
-	}
-	if s.Overlay != "" {
-		fmt.Fprintf(w, "overlay:    %s\n", s.Overlay)
-	}
-	if s.ExpiresAt != nil {
-		fmt.Fprintf(w, "expires_at: %s\n", s.ExpiresAt.UTC().Format(time.RFC3339))
-	}
-	fmt.Fprintf(w, "pid:        %d\n", s.PID)
-	fmt.Fprintf(w, "log:        %s\n", s.LogPath)
-	fmt.Fprintf(w, "opened_by:  %s\n", s.RequestID)
-	fmt.Fprintf(w, "request_id: %s\n", reqID)
-}
-
-func printEvidenceReport(w io.Writer, r session.EvidenceReport, reqID string) {
-	fmt.Fprintf(w, "session:        %s\n", r.SessionID)
-	fmt.Fprintf(w, "state:          %s\n", r.State)
-	fmt.Fprintf(w, "outcome:        %s\n", r.Outcome)
-	if r.Summary != "" {
-		fmt.Fprintf(w, "summary:        %s\n", r.Summary)
-	}
-	if r.KottosVersion != "" {
-		fmt.Fprintf(w, "kottos_version: %s\n", r.KottosVersion)
-	}
-	fmt.Fprintf(w, "profile:        %s (v%d, sha256=%s)\n", r.Profile.Name, r.Profile.Version, r.Profile.SHA256)
-	if r.Overlay != nil {
-		fmt.Fprintf(w, "overlay:        %s (sha256=%s)\n", r.Overlay.Path, r.Overlay.SHA256)
-	}
-	fmt.Fprintf(w, "opened_by:      %s\n", r.RequestID)
-	if r.CloseRequestID != "" {
-		fmt.Fprintf(w, "closed_by:      %s\n", r.CloseRequestID)
-	}
-	fmt.Fprintf(w, "duration_ms:    %d (startup_ms=%d)\n", r.Timings.DurationMS, r.Timings.StartupMS)
-	if r.Timings.EvidenceExpiresAt != nil {
-		fmt.Fprintf(w, "expires_at:     %s\n", r.Timings.EvidenceExpiresAt.UTC().Format(time.RFC3339))
-	}
-	fmt.Fprintf(w, "log:            %d bytes, %d lines (redacted)\n", r.Log.SizeBytes, r.Log.Lines)
-	fmt.Fprintf(w, "artifacts:      %d (%d screenshots)\n", r.ArtifactsCount, r.ScreenshotsCount)
-	for _, a := range r.Artifacts {
-		fmt.Fprintf(w, "  - [%s] %s (%d bytes, sha256=%s)\n", a.Kind, a.Path, a.SizeBytes, a.SHA256)
-	}
-	fmt.Fprintf(w, "request_id:     %s\n", reqID)
 }
 
 func printHelp(w io.Writer) {
@@ -898,6 +753,13 @@ Usage:
   kottos image list [<name>] [--state-dir <dir>] [--json]
   kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
   kottos version [--require-protocol <n>] [--json]
+  kottos connect <session-id> --host <destination> [--json]
+
+Another machine:
+  With --host <destination> every command runs on that machine through ssh.
+  KOTTOS_HOST does the same for every command but version. open also forwards
+  the endpoint to this machine, and connect restores that tunnel. Files given to
+  a command are local, while profiles, --policy and --state-dir are on the host.
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,
