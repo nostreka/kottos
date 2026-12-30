@@ -689,12 +689,12 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 					return nil, err
 				}
 				if len(safeArtifacts) > 0 {
-					if _, err := m.attachFiles(sess.ID, safeArtifacts, ArtifactKindArtifact, redactor); err != nil {
+					if _, err := m.attachFiles(sess.ID, safeArtifacts, ArtifactKindArtifact, redactor, redactorOK); err != nil {
 						return nil, err
 					}
 				}
 				if len(opts.Screenshots) > 0 {
-					if _, err := m.attachFiles(sess.ID, opts.Screenshots, ArtifactKindScreenshot, redactor); err != nil {
+					if _, err := m.attachFiles(sess.ID, opts.Screenshots, ArtifactKindScreenshot, redactor, redactorOK); err != nil {
 						return nil, err
 					}
 				}

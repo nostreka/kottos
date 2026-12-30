@@ -216,7 +216,7 @@ func (m *Manager) AddArtifacts(id string, paths []string, kind string) ([]Artifa
 			}
 		}
 	}
-	return m.attachFiles(sess.ID, paths, normKind, redactor)
+	return m.attachFiles(sess.ID, paths, normKind, redactor, redactorOK)
 }
 
 // ExportEvidence writes the complete evidence bundle (report.json, session.log,
@@ -246,14 +246,14 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 	if err != nil {
 		return nil, err
 	}
-	artifactRelPaths, err := m.listArtifactRelPaths(sess.ID, redactor, redactorOK)
+	entries, err := m.listArtifactEntries(sess.ID, redactor, redactorOK)
 	if err != nil {
 		return nil, err
 	}
 
 	lower := strings.ToLower(absOut)
 	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
-		files, totalBytes, report, err := m.exportTarGz(*sess, absOut, []byte(logText), artifactRelPaths, redactor, redactorOK)
+		files, totalBytes, report, err := m.exportTarGz(*sess, absOut, []byte(logText), entries, redactor, redactorOK)
 		if err != nil {
 			return nil, err
 		}
@@ -266,7 +266,7 @@ func (m *Manager) ExportEvidence(id string, outPath string) (*ExportResult, erro
 		}, nil
 	}
 
-	files, totalBytes, report, err := m.exportDir(*sess, absOut, []byte(logText), artifactRelPaths, redactor, redactorOK)
+	files, totalBytes, report, err := m.exportDir(*sess, absOut, []byte(logText), entries, redactor, redactorOK)
 	if err != nil {
 		return nil, err
 	}
@@ -553,7 +553,7 @@ func (m *Manager) validateAttachSources(id string, paths []string) error {
 	return nil
 }
 
-func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *redact.Redactor) ([]ArtifactInfo, error) {
+func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *redact.Redactor, redactorOK bool) ([]ArtifactInfo, error) {
 	// Open all sources atomically upfront so a live sandbox cannot swap a file
 	// for a symlink or FIFO between validation and copy.
 	sources := make([]*os.File, 0, len(paths))
@@ -606,8 +606,19 @@ func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *
 		if name == "" || name == "." || name == ".." {
 			return nil, fmt.Errorf("%w: invalid filename %q", ErrInvalidArtifact, src)
 		}
-		if redactor != nil && redactor.Text(name) != name {
-			return nil, fmt.Errorf("%w: artifact filename contains a secret and was rejected", ErrInvalidArtifact)
+		if redactorOK {
+			if redactor != nil && redactor.Text(name) != name {
+				return nil, fmt.Errorf("%w: artifact filename contains a secret and was rejected", ErrInvalidArtifact)
+			}
+		} else {
+			// When profile integrity cannot be verified, store under a neutral
+			// filename with only a known safe extension so original names cannot leak secrets.
+			ext := safeArtifactExtension(strings.ToLower(filepath.Ext(name)))
+			if kind == ArtifactKindScreenshot || classifyArtifact(name, strings.ToLower(filepath.Ext(name))) == ArtifactKindScreenshot {
+				name = "screenshot" + ext
+			} else {
+				name = "artifact" + ext
+			}
 		}
 		rel, outFile, err := createUniqueInRoot(root, subDir, name)
 		if err != nil {
@@ -622,7 +633,7 @@ func (m *Manager) attachFiles(id string, paths []string, kind string, redactor *
 			_ = root.Remove(rel)
 			return nil, fmt.Errorf("close artifact %s: %w", src, err)
 		}
-		art, ok, err := statArtifactInRoot(root, rel, redactor)
+		art, ok, err := statArtifactInRoot(root, rel, rel, redactor)
 		if err != nil {
 			return nil, err
 		}
@@ -663,11 +674,32 @@ func createUniqueInRoot(root *os.Root, subDir, name string) (string, *os.File, e
 	return "", nil, fmt.Errorf("%w: could not allocate unique filename for %q", ErrInvalidArtifact, name)
 }
 
-func (m *Manager) listArtifactRelPaths(id string, redactor *redact.Redactor, redactorOK bool) ([]string, error) {
+// artifactEntry maps an on-disk relative path inside artifactsDir to the
+// logical relative path exposed in reports and exports. When profile integrity
+// cannot be verified (redactorOK == false), exportRel is neutralized so
+// original filenames and directories cannot leak profile secret literals.
+type artifactEntry struct {
+	diskRel   string
+	exportRel string
+}
+
+func safeArtifactExtension(ext string) string {
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif",
+		".json", ".zip", ".html", ".xml", ".csv",
+		".pdf", ".bin", ".tar", ".gz", ".tgz",
+		".svg", ".mp4", ".webm":
+		return ext
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) listArtifactEntries(id string, redactor *redact.Redactor, redactorOK bool) ([]artifactEntry, error) {
 	baseDir := m.artifactsPath(id)
 	if _, err := os.Stat(baseDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return []string{}, nil
+			return []artifactEntry{}, nil
 		}
 		return nil, fmt.Errorf("stat artifacts directory: %w", err)
 	}
@@ -675,7 +707,7 @@ func (m *Manager) listArtifactRelPaths(id string, redactor *redact.Redactor, red
 		redactor = redact.New()
 	}
 
-	var relPaths []string
+	var diskPaths []string
 	err := filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -694,26 +726,45 @@ func (m *Manager) listArtifactRelPaths(id string, redactor *redact.Redactor, red
 			return err
 		}
 		slashRel := filepath.ToSlash(rel)
-		// Omit paths whose name or directory contains a detected secret.
-		if redactor.Text(slashRel) != slashRel {
+		if redactorOK && redactor.Text(slashRel) != slashRel {
+			// Omit paths whose name or directory contains a detected secret.
 			return nil
 		}
-		relPaths = append(relPaths, slashRel)
+		diskPaths = append(diskPaths, slashRel)
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("scan artifacts: %w", err)
 	}
-	sort.Strings(relPaths)
-	return relPaths, nil
+	sort.Strings(diskPaths)
+
+	entries := make([]artifactEntry, 0, len(diskPaths))
+	shotIdx := 0
+	artIdx := 0
+	for _, diskRel := range diskPaths {
+		exportRel := diskRel
+		if !redactorOK {
+			ext := strings.ToLower(filepath.Ext(diskRel))
+			safeExt := safeArtifactExtension(ext)
+			if classifyArtifact(diskRel, ext) == ArtifactKindScreenshot {
+				shotIdx++
+				exportRel = fmt.Sprintf("screenshots/screenshot-%d%s", shotIdx, safeExt)
+			} else {
+				artIdx++
+				exportRel = fmt.Sprintf("artifact-%d%s", artIdx, safeExt)
+			}
+		}
+		entries = append(entries, artifactEntry{diskRel: diskRel, exportRel: exportRel})
+	}
+	return entries, nil
 }
 
 func (m *Manager) scanArtifacts(id string, redactor *redact.Redactor, redactorOK bool) ([]ArtifactInfo, error) {
-	relPaths, err := m.listArtifactRelPaths(id, redactor, redactorOK)
+	entries, err := m.listArtifactEntries(id, redactor, redactorOK)
 	if err != nil {
 		return nil, err
 	}
-	if len(relPaths) == 0 {
+	if len(entries) == 0 {
 		return []ArtifactInfo{}, nil
 	}
 	root, err := os.OpenRoot(m.artifactsPath(id))
@@ -725,9 +776,9 @@ func (m *Manager) scanArtifacts(id string, redactor *redact.Redactor, redactorOK
 	}
 	defer root.Close()
 
-	artifacts := make([]ArtifactInfo, 0, len(relPaths))
-	for _, rel := range relPaths {
-		art, ok, err := statArtifactInRoot(root, rel, redactor)
+	artifacts := make([]ArtifactInfo, 0, len(entries))
+	for _, e := range entries {
+		art, ok, err := statArtifactInRoot(root, e.diskRel, e.exportRel, redactor)
 		if err != nil {
 			return nil, err
 		}
@@ -794,8 +845,8 @@ func artifactInfoFromStats(relPath string, size int64, sha string, modTime time.
 	}
 }
 
-func statArtifactInRoot(root *os.Root, relPath string, redactor *redact.Redactor) (ArtifactInfo, bool, error) {
-	f, info, err := openArtifactInRoot(root, relPath)
+func statArtifactInRoot(root *os.Root, diskRel, exportRel string, redactor *redact.Redactor) (ArtifactInfo, bool, error) {
+	f, info, err := openArtifactInRoot(root, diskRel)
 	if err != nil {
 		return ArtifactInfo{}, false, err
 	}
@@ -808,7 +859,7 @@ func statArtifactInRoot(root *os.Root, relPath string, redactor *redact.Redactor
 		size int64
 		sum  string
 	)
-	if isTextArtifact(relPath) {
+	if isTextArtifact(diskRel) {
 		data, err := io.ReadAll(f)
 		if err != nil {
 			return ArtifactInfo{}, false, err
@@ -829,7 +880,7 @@ func statArtifactInRoot(root *os.Root, relPath string, redactor *redact.Redactor
 		size = n
 		sum = hex.EncodeToString(h.Sum(nil))
 	}
-	return artifactInfoFromStats(relPath, size, sum, info.ModTime()), true, nil
+	return artifactInfoFromStats(exportRel, size, sum, info.ModTime()), true, nil
 }
 
 func classifyArtifact(relPath, ext string) string {
@@ -882,16 +933,16 @@ func copyAndHashReaderToWriter(src io.Reader, name string, dst io.Writer, redact
 	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func (m *Manager) exportDir(sess Session, outDir string, logBytes []byte, relPaths []string, redactor *redact.Redactor, redactorOK bool) (int, int64, *EvidenceReport, error) {
+func (m *Manager) exportDir(sess Session, outDir string, logBytes []byte, entries []artifactEntry, redactor *redact.Redactor, redactorOK bool) (int, int64, *EvidenceReport, error) {
 	if info, err := os.Stat(outDir); err == nil {
 		if !info.IsDir() {
 			return 0, 0, nil, fmt.Errorf("%w: export path %s already exists and is not a directory", ErrInvalidOption, outDir)
 		}
-		entries, err := os.ReadDir(outDir)
+		dirEntries, err := os.ReadDir(outDir)
 		if err != nil {
 			return 0, 0, nil, fmt.Errorf("read export directory: %w", err)
 		}
-		if len(entries) > 0 {
+		if len(dirEntries) > 0 {
 			return 0, 0, nil, fmt.Errorf("%w: export directory %s is not empty", ErrInvalidOption, outDir)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -902,26 +953,26 @@ func (m *Manager) exportDir(sess Session, outDir string, logBytes []byte, relPat
 		return 0, 0, nil, fmt.Errorf("create export directory: %w", err)
 	}
 
-	exportedArtifacts := make([]ArtifactInfo, 0, len(relPaths))
+	exportedArtifacts := make([]ArtifactInfo, 0, len(entries))
 	files := 0
 	var total int64
 
-	if len(relPaths) > 0 {
+	if len(entries) > 0 {
 		root, err := os.OpenRoot(m.artifactsPath(sess.ID))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return 0, 0, nil, fmt.Errorf("open artifacts root: %w", err)
 		}
 		if root != nil {
 			defer root.Close()
-			for _, rel := range relPaths {
-				srcFile, info, err := openArtifactInRoot(root, rel)
+			for _, e := range entries {
+				srcFile, info, err := openArtifactInRoot(root, e.diskRel)
 				if err != nil {
-					return 0, 0, nil, fmt.Errorf("open artifact %s: %w", rel, err)
+					return 0, 0, nil, fmt.Errorf("open artifact %s: %w", e.exportRel, err)
 				}
 				if srcFile == nil {
 					continue
 				}
-				dst := filepath.Join(outDir, "artifacts", filepath.FromSlash(rel))
+				dst := filepath.Join(outDir, "artifacts", filepath.FromSlash(e.exportRel))
 				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 					_ = srcFile.Close()
 					return 0, 0, nil, fmt.Errorf("create artifact export directory: %w", err)
@@ -929,18 +980,18 @@ func (m *Manager) exportDir(sess Session, outDir string, logBytes []byte, relPat
 				outFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 				if err != nil {
 					_ = srcFile.Close()
-					return 0, 0, nil, fmt.Errorf("create exported artifact %s: %w", rel, err)
+					return 0, 0, nil, fmt.Errorf("create exported artifact %s: %w", e.exportRel, err)
 				}
-				n, sha, copyErr := copyAndHashReaderToWriter(srcFile, rel, outFile, redactor)
+				n, sha, copyErr := copyAndHashReaderToWriter(srcFile, e.diskRel, outFile, redactor)
 				closeErr := outFile.Close()
 				_ = srcFile.Close()
 				if copyErr != nil {
-					return 0, 0, nil, fmt.Errorf("export artifact %s: %w", rel, copyErr)
+					return 0, 0, nil, fmt.Errorf("export artifact %s: %w", e.exportRel, copyErr)
 				}
 				if closeErr != nil {
-					return 0, 0, nil, fmt.Errorf("close exported artifact %s: %w", rel, closeErr)
+					return 0, 0, nil, fmt.Errorf("close exported artifact %s: %w", e.exportRel, closeErr)
 				}
-				exportedArtifacts = append(exportedArtifacts, artifactInfoFromStats(rel, n, sha, info.ModTime()))
+				exportedArtifacts = append(exportedArtifacts, artifactInfoFromStats(e.exportRel, n, sha, info.ModTime()))
 				total += n
 				files++
 			}
@@ -965,7 +1016,7 @@ func (m *Manager) exportDir(sess Session, outDir string, logBytes []byte, relPat
 	return files, total, report, nil
 }
 
-func (m *Manager) exportTarGz(sess Session, outFile string, logBytes []byte, relPaths []string, redactor *redact.Redactor, redactorOK bool) (int, int64, *EvidenceReport, error) {
+func (m *Manager) exportTarGz(sess Session, outFile string, logBytes []byte, entries []artifactEntry, redactor *redact.Redactor, redactorOK bool) (int, int64, *EvidenceReport, error) {
 	if err := os.MkdirAll(filepath.Dir(outFile), 0o755); err != nil {
 		return 0, 0, nil, fmt.Errorf("create archive parent directory: %w", err)
 	}
@@ -1002,21 +1053,21 @@ func (m *Manager) exportTarGz(sess Session, outFile string, logBytes []byte, rel
 	if redactor == nil {
 		redactor = redact.New()
 	}
-	exportedArtifacts := make([]ArtifactInfo, 0, len(relPaths))
+	exportedArtifacts := make([]ArtifactInfo, 0, len(entries))
 	files := 0
 	var total int64
 
-	if len(relPaths) > 0 {
+	if len(entries) > 0 {
 		root, err := os.OpenRoot(m.artifactsPath(sess.ID))
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return cleanupOnErr(fmt.Errorf("open artifacts root: %w", err))
 		}
 		if root != nil {
 			defer root.Close()
-			for _, rel := range relPaths {
-				srcFile, info, err := openArtifactInRoot(root, rel)
+			for _, e := range entries {
+				srcFile, info, err := openArtifactInRoot(root, e.diskRel)
 				if err != nil {
-					return cleanupOnErr(fmt.Errorf("open artifact %s: %w", rel, err))
+					return cleanupOnErr(fmt.Errorf("open artifact %s: %w", e.exportRel, err))
 				}
 				if srcFile == nil {
 					continue
@@ -1024,16 +1075,16 @@ func (m *Manager) exportTarGz(sess Session, outFile string, logBytes []byte, rel
 				data, err := io.ReadAll(srcFile)
 				_ = srcFile.Close()
 				if err != nil {
-					return cleanupOnErr(fmt.Errorf("read artifact %s: %w", rel, err))
+					return cleanupOnErr(fmt.Errorf("read artifact %s: %w", e.exportRel, err))
 				}
-				if isTextArtifact(rel) {
+				if isTextArtifact(e.diskRel) {
 					data = []byte(redactor.Text(string(data)))
 				}
-				if err := writeBytes("artifacts/"+rel, data); err != nil {
-					return cleanupOnErr(fmt.Errorf("write artifact %s to archive: %w", rel, err))
+				if err := writeBytes("artifacts/"+e.exportRel, data); err != nil {
+					return cleanupOnErr(fmt.Errorf("write artifact %s to archive: %w", e.exportRel, err))
 				}
 				digest := sha256.Sum256(data)
-				exportedArtifacts = append(exportedArtifacts, artifactInfoFromStats(rel, int64(len(data)), hex.EncodeToString(digest[:]), info.ModTime()))
+				exportedArtifacts = append(exportedArtifacts, artifactInfoFromStats(e.exportRel, int64(len(data)), hex.EncodeToString(digest[:]), info.ModTime()))
 				files++
 				total += int64(len(data))
 			}

@@ -1174,6 +1174,120 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("deleted or modified profile neutralizes artifact filenames and directories across evidence, export, and add", func(t *testing.T) {
+		for _, mode := range []string{"deleted", "modified"} {
+			t.Run(mode, func(t *testing.T) {
+				stateDir := t.TempDir()
+				projectDir := t.TempDir()
+				secretMarker := "bare-fname-marker-991"
+				profPath := filepath.Join(projectDir, "kottos.profile.json")
+				script := "printf 'png1' > \"$KOTTOS_ARTIFACTS/shot-" + secretMarker + ".png\"; " +
+					"mkdir -p \"$KOTTOS_ARTIFACTS/dir-" + secretMarker + "\"; " +
+					"printf 'bin1' > \"$KOTTOS_ARTIFACTS/dir-" + secretMarker + "/data." + secretMarker + "\"; sleep 30"
+				profJSON := `{
+  "version": 1,
+  "name": "tamper-fname",
+  "command": ["sh", "-c", ` + mustJSONString(t, script) + `],
+  "env": {"TEST_TOKEN": "` + secretMarker + `"},
+  "permissions": {"tools": ["mkdir", "sleep"]}
+}`
+				if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				p, err := profile.LoadFile(profPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr, err := NewManager(stateDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer mgr.CloseStore()
+
+				openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-tamper-fname-" + mode})
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := os.Stat(filepath.Join(openRes.Session.ArtifactsDir, "dir-"+secretMarker, "data."+secretMarker)); err == nil {
+						break
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+
+				if mode == "deleted" {
+					if err := os.Remove(profPath); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					modified := strings.ReplaceAll(profJSON, secretMarker, "changed-token-value")
+					if err := os.WriteFile(profPath, []byte(modified), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// AddArtifacts with secret in filename must neutralize the stored/returned name.
+				addFile := filepath.Join(t.TempDir(), "add-"+secretMarker+".png")
+				if err := os.WriteFile(addFile, []byte("png2"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				added, err := mgr.AddArtifacts(openRes.Session.ID, []string{addFile}, ArtifactKindScreenshot)
+				if err != nil {
+					t.Fatalf("AddArtifacts: %v", err)
+				}
+				addedJSON, _ := json.Marshal(added)
+				if strings.Contains(string(addedJSON), secretMarker) {
+					t.Fatalf("AddArtifacts leaked secret in returned name: %s", string(addedJSON))
+				}
+
+				// Evidence report must preserve non-text artifacts under neutral names with zero secret leakage.
+				rep, err := mgr.Evidence(openRes.Session.ID)
+				if err != nil {
+					t.Fatalf("Evidence: %v", err)
+				}
+				repJSON, _ := json.Marshal(rep)
+				if strings.Contains(string(repJSON), secretMarker) {
+					t.Fatalf("Evidence report leaked secret: %s", string(repJSON))
+				}
+				if rep.ArtifactsCount != 3 || rep.ScreenshotsCount != 2 {
+					t.Fatalf("expected 3 artifacts (2 screenshots), got %d (%d screenshots): %+v", rep.ArtifactsCount, rep.ScreenshotsCount, rep.Artifacts)
+				}
+
+				// Export to dir and tar.gz must use the exact same neutral paths and never leak the secret.
+				outDir := filepath.Join(t.TempDir(), "exp-dir")
+				dirRes, err := mgr.ExportEvidence(openRes.Session.ID, outDir)
+				if err != nil {
+					t.Fatalf("ExportEvidence(dir): %v", err)
+				}
+				dirReportBytes, err := os.ReadFile(filepath.Join(outDir, "report.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(dirReportBytes), secretMarker) {
+					t.Fatalf("exported dir report.json leaked secret: %s", string(dirReportBytes))
+				}
+				for _, a := range dirRes.Report.Artifacts {
+					if _, err := os.Stat(filepath.Join(outDir, "artifacts", filepath.FromSlash(a.Path))); err != nil {
+						t.Fatalf("missing exported neutral artifact %s: %v", a.Path, err)
+					}
+				}
+
+				outTar := filepath.Join(t.TempDir(), "exp.tar.gz")
+				if _, err := mgr.ExportEvidence(openRes.Session.ID, outTar); err != nil {
+					t.Fatalf("ExportEvidence(tar.gz): %v", err)
+				}
+				for name := range listTarGzEntries(t, outTar) {
+					if strings.Contains(name, secretMarker) {
+						t.Fatalf("tar.gz entry leaked secret: %s", name)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("unreadable artifact propagates permission error on Evidence and Export", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root bypasses file permissions")
