@@ -303,6 +303,19 @@ func limitResources(asked, limit profile.Resources) (profile.Resources, error) {
 	return asked, nil
 }
 
+// CheckShared refuses directories that nobody wants to expose as a whole, such as
+// a home directory, before they are sent to another machine.
+func CheckShared(path string) error {
+	real, err := realPath(path)
+	if err == nil {
+		err = checkImplicitGrant(real)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrDenied, err)
+	}
+	return nil
+}
+
 // checkImplicitGrant guards paths exposed without a policy entry. A profile
 // placed directly in the home directory must not expose all of it.
 func checkImplicitGrant(path string) error {

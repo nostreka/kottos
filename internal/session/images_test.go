@@ -271,7 +271,7 @@ func TestInterruptedImageAddLeavesNothing(t *testing.T) {
 	}
 
 	// A killed process leaves its directory and loses the lock.
-	dir, lock, err := mgr.newImageDir(context.Background())
+	dir, lock, err := mgr.newLockedDir(context.Background(), mgr.store.imagesDir, "img")
 	if err != nil {
 		t.Fatal(err)
 	}

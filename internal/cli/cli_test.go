@@ -20,7 +20,12 @@ import (
 
 func TestMain(m *testing.M) {
 	sandbox.RunInit()
-	os.Exit(m.Run())
+	runHostTestHelper()
+	code := m.Run()
+	if hostTestBinaries.dir != "" {
+		_ = os.RemoveAll(hostTestBinaries.dir)
+	}
+	os.Exit(code)
 }
 
 func runCLI(args ...string) (int, string, string) {

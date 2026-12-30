@@ -156,6 +156,42 @@ Nothing is removed on its own. An image that is only added is unused, so promote
 
 `gc` reports `freed_bytes`, the measured change of free space on the file system. It can differ from the `bytes` of the removed images. Where the file system shares blocks between copies, they are freed only with the last copy. Other programs writing to the same disk change it too.
 
+## Environments on another machine
+
+With `--host <destination>` a command runs on another machine. `KOTTOS_HOST` does the same for all commands except `version`. Kottos starts the system `ssh` with that destination, so your SSH configuration, keys, certificates and agent apply. It never asks for a password, and it neither reads nor stores credentials. Check the setup with `kottos version --host <destination>`.
+
+### What the account on the host needs
+
+- `kottos` in the `PATH` of non-interactive SSH commands. `ssh <destination> kottos version` must work. Both sides must speak the same remote version, otherwise commands fail with `incompatible_protocol` before they do anything. The same release on both sides always works.
+- [bubblewrap](https://github.com/containers/bubblewrap) and unprivileged user namespaces, as for local environments. Root access is not needed.
+- For profiles with resource limits, a systemd user session that stays after logout: `loginctl enable-linger <account>`. Without limits, environments also survive the end of the SSH connection unless systemd-logind is set to `KillUserProcesses=yes`.
+- An SSH server that lets the account run commands and forward local ports to `127.0.0.1` (`AllowTcpForwarding local` or `yes`).
+- Its own policy file, if profiles need more than the defaults.
+
+### Which files are where
+
+Files given to a command are on your machine: `--overlay`, the directory of `image add`, and the files of `evidence add`, `close --artifact` and `close --screenshot`. Kottos sends them over the same connection and removes them on the host after the command, or an overlay when its session ends. The whole directory is sent, including hidden and ignored files. A directory that contains your home directory or the shared temporary directory is refused. `evidence export --out` writes to your machine.
+
+`--state-dir`, `--policy` and a profile path given to `open` are on the host, relative to the home directory there. To run a local directory, add it with `image add` first. `--owner` defaults to the account on the host.
+
+### Endpoint and tunnel
+
+`open` forwards the port of the endpoint through SSH. The `endpoint` is the same `http://127.0.0.1:<port>` on both machines, so `Host` and `Origin` are what the application expects. The tunnel listens only on `127.0.0.1`.
+
+- One `ssh` process per session keeps the tunnel after `open` returns. It ends with `close`, and also when the session expires or somebody else closes it.
+- After a lost connection or a restart of your machine, `kottos connect <session-id>` or the same `open` with the same `--request-id` restores the tunnel. Use `connect` when the tunnel seems up but does not answer: it always makes a new one.
+- When the port is taken on your machine, the command fails with `port_unavailable`. When the server does not forward ports, it fails with `forwarding_refused`. A session that `open` has just started is closed again then. One that was running before stays.
+
+### Lost connections
+
+`connection_failed` means that SSH could not connect or lost the connection. It says nothing about the environment. An `open` that has reached the host with all its files continues there, and the same `open` with the same `--request-id` returns that session instead of starting another. Always pass your own `--request-id` for this. Interrupting `open` with Ctrl-C is different: it cancels the start on the host too.
+
+`remote_unavailable` means that the host answered but `kottos` did not, for example because it is not in `PATH`.
+
+### Output
+
+The JSON is the same as for a local command, with `"host"` added to the envelope and to each session. A running session also has `"tunnel"`, which is `up` while its `ssh` process runs on this machine and `down` otherwise. Paths and process IDs in a session are those of the host. If `open` started a session but lost the connection before the tunnel was ready, the error envelope has the `"session"` too.
+
 ## Evidence and retention
 
 Each running session collects execution evidence without leaking secrets:
@@ -168,7 +204,7 @@ Each running session collects execution evidence without leaking secrets:
 
 ## CLI Output Contract
 
-All commands (`open`, `status`, `close`, `evidence`, `image`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
+All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
 
 Success envelope for single-session commands (`open`, `close`):
 
@@ -214,6 +250,6 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`. With `--host` also `connection_failed`, `remote_unavailable`, `port_unavailable` and `forwarding_refused`.
 
 `kottos version [--require-protocol <n>] [--json]` reports build and source identity (`version`, `commit`, `build_date`, `source_repo`, `protocol_version`, `profile_version`, `go_version`, `os`, `arch`). When `--require-protocol` does not match the binary's `protocol_version`, it exits non-zero with `incompatible_protocol`.

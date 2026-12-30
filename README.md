@@ -56,8 +56,32 @@ Keep versions of an environment in the local image store and open them by name:
 
 See [Image store](docs/profile-contract.md#image-store).
 
-All commands (`open`, `status`, `close`, `evidence`, `image`, `version`) support:
+### On another machine
 
+Environments can live on another Linux machine that you reach over SSH. Install
+the same version of `kottos` there and name the machine with `--host`, or once
+with `KOTTOS_HOST`:
+
+```sh
+export KOTTOS_HOST=user@build-host     # anything that `ssh` accepts
+
+kottos image add ./my-app              # sends the directory
+kottos open my-app@<id> --overlay ./my-changes --request-id req-1
+curl http://127.0.0.1:<port>/          # the endpoint works here
+kottos connect <session-id>            # after a lost connection or a restart
+kottos evidence export <session-id> --out ./evidence-bundle
+kottos close <session-id>
+```
+
+There is no server to run and no port to open. See
+[Environments on another machine](docs/profile-contract.md#environments-on-another-machine)
+for what the account there needs.
+
+### Options
+
+All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `version`) support:
+
+- `--host <destination>`: run the command on that machine over SSH (default: `KOTTOS_HOST`, which `version` ignores)
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; see [Retries and recovery](docs/profile-contract.md#retries-and-recovery))
 - `--json`: machine-readable JSON output for both success and error responses
 - `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), redacted session logs, per-session volumes, post-close evidence bundles, and the image store

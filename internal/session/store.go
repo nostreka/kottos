@@ -75,8 +75,9 @@ const sessionColumns = `
 `
 
 type store struct {
-	db        *sql.DB
-	imagesDir string
+	db         *sql.DB
+	imagesDir  string
+	uploadsDir string
 }
 
 func openStore(dbPath string) (*store, error) {
@@ -107,7 +108,8 @@ func openStore(dbPath string) (*store, error) {
 		return nil, fmt.Errorf("initialize sqlite store: %w", err)
 	}
 
-	return &store{db: db, imagesDir: filepath.Join(filepath.Dir(dbPath), "images")}, nil
+	stateDir := filepath.Dir(dbPath)
+	return &store{db: db, imagesDir: filepath.Join(stateDir, "images"), uploadsDir: filepath.Join(stateDir, "uploads")}, nil
 }
 
 func isSQLiteBusy(err error) bool {
@@ -209,7 +211,7 @@ func (s *store) reserveSlotOnce(ctx context.Context, candidate Session, maxSlots
 		sameImageRef := existing.ImageID != "" && candidate.ImageID != "" && existing.ProfileChannel == candidate.ProfileChannel
 		if existing.ProfileName == candidate.ProfileName &&
 			(existing.ProfilePath == candidate.ProfilePath || sameImageRef) &&
-			existing.Overlay == candidate.Overlay {
+			s.sameOverlay(existing.Overlay, candidate.Overlay) {
 			switch existing.State {
 			case StateRunning:
 				return reserveResult{Session: existing, Reused: true}, nil
@@ -637,14 +639,14 @@ type rowScanner interface {
 
 func scanSession(row rowScanner) (Session, error) {
 	var (
-		sess       Session
-		slotVal    sql.NullInt64
-		stateStr   string
-		startTicks int64
-		expiresStr string
-		memMB      int
-		cpus       float64
-		procs      int
+		sess               Session
+		slotVal            sql.NullInt64
+		stateStr           string
+		startTicks         int64
+		expiresStr         string
+		memMB              int
+		cpus               float64
+		procs              int
 		createdStr         string
 		updatedStr         string
 		closedStr          string
