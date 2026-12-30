@@ -483,13 +483,16 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	bootID := readBootID()
 	startTicks, _, _ := readProcStat(pid)
 
-	cleanup := func() {
+	// cleanup returns the end of the log, which is complete once all is stopped.
+	cleanup := func() string {
 		terminateProcessGroup(pgid, 2*time.Second)
 		select {
 		case <-waitDone:
 		case <-time.After(1 * time.Second):
 		}
+		tail := logRedactor.Text(readLogTail(logPath, 512))
 		releaseReservation()
+		return tail
 	}
 
 	var endpoint string
@@ -501,8 +504,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		}
 		healthURL := endpoint + opts.Profile.Healthcheck.Path
 		if err := waitForHealth(ctx, healthURL, timeout, waitDone); err != nil {
-			tail := logRedactor.Text(readLogTail(logPath, 512))
-			cleanup()
+			tail := cleanup()
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, fmt.Errorf("open canceled and cleaned up: %w", err)
 			}
@@ -525,8 +527,7 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 		}()
 		select {
 		case err := <-waitDone:
-			tail := logRedactor.Text(readLogTail(logPath, 512))
-			cleanup()
+			tail := cleanup()
 			if isSandboxFailure(tail) {
 				return nil, fmt.Errorf("%w: %s", sandbox.ErrUnavailable, tail)
 			}
@@ -745,7 +746,7 @@ func (m *Manager) CloseWithOptions(id string, opts CloseOptions) (*CloseResult, 
 			}
 
 			if from == StateRunning {
-				terminateSession(sess, 3*time.Second)
+				terminateSession(sess, sandbox.StopGrace)
 				// Evidence is kept from the end of the environment on.
 				now = time.Now().UTC()
 			}
@@ -872,6 +873,10 @@ func (m *Manager) reconcile(s Session) (Session, error) {
 	var endedAt time.Time
 	switch {
 	case s.ExpiresAt != nil && !now.Before(*s.ExpiresAt):
+		// The environment stops itself then. Let it finish before using force.
+		for deadline := s.ExpiresAt.Add(sandbox.StopGrace + 500*time.Millisecond); time.Now().Before(deadline) && isSessionGroupOwned(s); {
+			time.Sleep(50 * time.Millisecond)
+		}
 		terminateSession(s, 2*time.Second)
 		s.State = StateExpired
 		if s.Outcome == "" {

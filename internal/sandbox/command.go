@@ -38,7 +38,7 @@ type Environment struct {
 	Started <-chan struct{}
 	// Ended receives a value when the command has ended, and again when the
 	// whole environment has. Processes that the command left behind keep the
-	// environment running if it exited with 0.
+	// environment running if it exited with 0. Then it is closed.
 	Ended <-chan error
 }
 
@@ -145,7 +145,9 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 		return nil, err
 	}
 	started, ended := make(chan struct{}), make(chan error, 2)
+	progressDone := make(chan struct{})
 	go func() {
+		defer close(progressDone)
 		defer progressR.Close()
 		_, err := progressR.Read(make([]byte, 1))
 		close(started)
@@ -159,7 +161,9 @@ func (plan *Plan) Start(env []string, owner string, listener *net.TCPListener, l
 		err := cmd.Wait()
 		// Until now, so that bwrap could still write the exit status.
 		_ = statusR.Close()
+		<-progressDone
 		ended <- err
+		close(ended)
 	}()
 	return &Environment{PID: cmd.Process.Pid, Started: started, Ended: ended}, nil
 }

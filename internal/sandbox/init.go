@@ -14,13 +14,12 @@ import (
 	"time"
 
 	"github.com/nostreka/kottos/internal/redact"
-	"golang.org/x/sys/unix"
 )
 
 const initArg = "__sandbox-init"
 
-// stopGrace is how long the environment may take to stop before it is killed.
-const stopGrace = 3 * time.Second
+// StopGrace is how long an environment may take to stop before it is killed.
+const StopGrace = 3 * time.Second
 
 // Descriptors that Start passes to the first process of the environment.
 const (
@@ -148,7 +147,7 @@ func runInit() (int, error) {
 	var killC <-chan time.Time
 	stop := func(code int) {
 		if killC == nil {
-			stopCode, killC = code, time.After(stopGrace)
+			stopCode, killC = code, time.After(StopGrace)
 		}
 	}
 	for {
@@ -166,8 +165,7 @@ func runInit() (int, error) {
 				return code, nil
 			}
 			// The command may leave processes behind on purpose. Stay with them,
-			// but let the opener know, once the log has what the command wrote.
-			waitForEmptyPipe(logR, copyDone)
+			// but let the opener know.
 			_, _ = progress.Write([]byte{0})
 		case <-allExited:
 			finish()
@@ -187,7 +185,9 @@ func runInit() (int, error) {
 			}
 			stop(128 + int(syscall.SIGTERM))
 		case <-ttlC:
-			_ = syscall.Kill(-1, syscall.SIGTERM)
+			if killC == nil {
+				_ = syscall.Kill(-1, syscall.SIGTERM)
+			}
 			stop(124)
 		case <-killC:
 			finish()
@@ -198,9 +198,9 @@ func runInit() (int, error) {
 
 // reap collects every process that ends in the environment, as its first
 // process has to. exited delivers the status of the process main. allExited is
-// closed afterwards, when no process is left.
+// closed when no process is left, but never before that status was received.
 func reap(main int) (exited <-chan syscall.WaitStatus, allExited <-chan struct{}) {
-	status, done := make(chan syscall.WaitStatus, 1), make(chan struct{})
+	status, done := make(chan syscall.WaitStatus), make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
@@ -218,40 +218,6 @@ func reap(main int) (exited <-chan syscall.WaitStatus, allExited <-chan struct{}
 		}
 	}()
 	return status, done
-}
-
-// waitForEmptyPipe waits until everything written to r so far has been read.
-func waitForEmptyPipe(r *os.File, copyDone <-chan struct{}) {
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
-		if n, err := pipeUnreadBytes(r); err == nil && n == 0 {
-			return
-		}
-		select {
-		case <-copyDone:
-			return
-		case <-time.After(5 * time.Millisecond):
-		}
-	}
-}
-
-// pipeUnreadBytes queries the kernel pipe buffer size via SyscallConn so f
-// stays registered with Go's netpoller (unlike f.Fd(), which switches it to
-// blocking mode and prevents Close() from waking a blocked Read()).
-func pipeUnreadBytes(f *os.File) (int, error) {
-	rc, err := f.SyscallConn()
-	if err != nil {
-		return 0, err
-	}
-	var (
-		n    int
-		ierr error
-	)
-	if err := rc.Control(func(fd uintptr) {
-		n, ierr = unix.IoctlGetInt(int(fd), unix.TIOCINQ)
-	}); err != nil {
-		return 0, err
-	}
-	return n, ierr
 }
 
 func forward(listener net.Listener, target string) {

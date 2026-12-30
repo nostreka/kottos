@@ -36,19 +36,25 @@ func newTrial(t *testing.T, command string) *trial {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := fmt.Sprintf(`{"version": 1, "name": "trial", "command": ["sh", "-c", %q],
-"permissions": {"tools": ["setsid", "sleep"]}, "healthcheck": {"path": "/", "timeout_seconds": 20}}`, command)
-	for name, content := range map[string][]byte{"echo": binary, "kottos.profile.json": []byte(data)} {
-		if err := os.WriteFile(filepath.Join(tr.project, name), content, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(tr.project, "echo"), binary, 0o755); err != nil {
+		t.Fatal(err)
 	}
+	tr.writeProfile(command, `, "healthcheck": {"path": "/", "timeout_seconds": 20}`)
 	t.Cleanup(func() {
 		for _, s := range *tr.run("status").Sessions {
 			tr.run("close", s.ID)
 		}
 	})
 	return tr
+}
+
+func (tr *trial) writeProfile(command, healthcheck string) {
+	tr.t.Helper()
+	data := fmt.Sprintf(`{"version": 1, "name": "trial", "command": ["sh", "-c", %q],
+"permissions": {"tools": ["setsid", "sleep"]}%s}`, command, healthcheck)
+	if err := os.WriteFile(filepath.Join(tr.project, "kottos.profile.json"), []byte(data), 0o644); err != nil {
+		tr.t.Fatal(err)
+	}
 }
 
 func (tr *trial) command(args ...string) *exec.Cmd {
@@ -313,26 +319,60 @@ func TestLeaseEndsWithoutCaller(t *testing.T) {
 	}
 }
 
+// A process that never stops writing to the log must not hold up anything.
+func TestBusyLogDelaysNothing(t *testing.T) {
+	const noise = "while :; do echo noise; done & "
+	t.Run("lease", func(t *testing.T) {
+		tr := newTrial(t, noise+"./echo & sleep 2.5")
+		s := tr.mustRun("open", tr.project, "--ttl", "3s").Session
+		environment := environmentOf(t, s.PID)
+		tr.expectEnded(environment, time.Until(s.ExpiresAt.Add(3*time.Second)))
+	})
+	t.Run("immediate exit", func(t *testing.T) {
+		tr := newTrial(t, "")
+		tr.writeProfile(noise+"exit 0", "")
+		if got := tr.run("open", tr.project); got.Error == nil || got.Error.Code != "start_failed" {
+			t.Fatalf("expected start_failed, got %+v", got)
+		}
+	})
+}
+
+func TestStartReportsExitStatus(t *testing.T) {
+	tr := newTrial(t, "exit 42")
+	for range 20 {
+		if got := tr.run("open", tr.project); got.Error == nil || !strings.Contains(got.Error.Message, "exit status 42") {
+			t.Fatalf("expected exit status 42, got %+v", got.Error)
+		}
+	}
+}
+
 // However it is stopped, the command gets one signal and the time to finish.
 func TestStopLetsCommandFinish(t *testing.T) {
-	for name, stop := range map[string]func(*trial, *session.Session){
-		"close": func(tr *trial, s *session.Session) {
+	for name, tc := range map[string]struct {
+		ttl, needs string
+		stop       func(*trial, *session.Session)
+	}{
+		"close": {"60s", "1", func(tr *trial, s *session.Session) {
 			// Stopping takes longer than this, and must not use it up.
 			tr.mustRun("close", s.ID, "--evidence-ttl", "900ms")
-		},
-		"killed supervisor": func(_ *trial, s *session.Session) { _ = syscall.Kill(s.PID, syscall.SIGKILL) },
-		"lease":             func(*trial, *session.Session) {},
+		}},
+		"killed supervisor": {"60s", "1", func(_ *trial, s *session.Session) { _ = syscall.Kill(s.PID, syscall.SIGKILL) }},
+		"lease":             {"3s", "1", func(*trial, *session.Session) {}},
+		"close just before the lease ends": {"4s", "2", func(tr *trial, s *session.Session) {
+			time.Sleep(time.Until(s.ExpiresAt.Add(-700 * time.Millisecond)))
+			tr.mustRun("close", s.ID)
+		}},
+		"status just after the lease ended": {"3s", "2.4", func(tr *trial, s *session.Session) {
+			time.Sleep(time.Until(s.ExpiresAt.Add(200 * time.Millisecond)))
+			tr.mustRun("status", s.ID)
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			tr := newTrial(t, `cd "$KOTTOS_ARTIFACTS"; trap 'echo TERM >> signals' TERM
-"$OLDPWD/echo" & while [ ! -e signals ]; do sleep 0.1; done; sleep 1; echo TERM > finished`)
-			ttl := "60s"
-			if name == "lease" {
-				ttl = "3s"
-			}
-			s := tr.mustRun("open", tr.project, "--ttl", ttl).Session
+"$OLDPWD/echo" & while [ ! -e signals ]; do sleep 0.1; done; sleep `+tc.needs+`; echo TERM > finished`)
+			s := tr.mustRun("open", tr.project, "--ttl", tc.ttl).Session
 			environment := environmentOf(t, s.PID)
-			stop(tr, s)
+			tc.stop(tr, s)
 			tr.expectEnded(environment, 8*time.Second)
 			for _, file := range []string{"signals", "finished"} {
 				if data, err := os.ReadFile(filepath.Join(s.ArtifactsDir, file)); err != nil || string(data) != "TERM\n" {
