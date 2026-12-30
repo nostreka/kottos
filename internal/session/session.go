@@ -137,8 +137,9 @@ type CloseResult struct {
 
 // Manager coordinates local environment sessions under a state directory.
 type Manager struct {
-	StateDir string
-	store    *store
+	StateDir    string
+	rawStateDir string
+	store       *store
 }
 
 // NewManager creates a Manager backed by SQLite inside stateDir.
@@ -163,7 +164,7 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	mgr := &Manager{StateDir: realDir, store: st}
+	mgr := &Manager{StateDir: realDir, rawStateDir: absDir, store: st}
 	if err := mgr.importLegacySessions(); err != nil {
 		_ = st.close()
 		return nil, err
@@ -320,7 +321,10 @@ func (m *Manager) Open(ctx context.Context, opts OpenOptions) (*OpenResult, erro
 	artifactsDir := m.artifactsPath(sessionID)
 	logPath := m.logPath(sessionID)
 
-	profileSHA256, _ := hashFileSHA256(opts.Profile.SourcePath)
+	profileSHA256 := opts.Profile.SHA256
+	if profileSHA256 == "" && opts.Profile.SourcePath != "" {
+		profileSHA256, _ = hashFileSHA256(opts.Profile.SourcePath)
+	}
 	overlaySHA256 := ""
 	if overlayAbs != "" {
 		overlaySHA256 = hashPathSHA256(overlayAbs)

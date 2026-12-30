@@ -2,6 +2,8 @@ package profile
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -132,6 +134,8 @@ type Profile struct {
 
 	// SourcePath is the resolved absolute path of the loaded profile file.
 	SourcePath string `json:"-"`
+	// SHA256 is the hex-encoded SHA-256 digest of the exact bytes parsed by LoadFile.
+	SHA256 string `json:"-"`
 	// ResolvedWorkdir is the absolute working directory for executing Command.
 	ResolvedWorkdir string `json:"-"`
 	// Channel is the optional @channel suffix from a profile reference (e.g. "latest").
@@ -236,6 +240,8 @@ func LoadFile(path string) (*Profile, error) {
 	if err != nil {
 		return nil, err
 	}
+	sum := sha256.Sum256(data)
+	p.SHA256 = hex.EncodeToString(sum[:])
 	p.SourcePath = absPath
 	baseDir := filepath.Dir(absPath)
 	if p.Workdir == "" {

@@ -981,13 +981,15 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 		}
 
 		projectDir := t.TempDir()
-		outsideHost := filepath.Join(t.TempDir(), "host-only.bin")
+		outsideDir := t.TempDir()
+		outsideHost := filepath.Join(outsideDir, "host-only.bin")
 		if err := os.WriteFile(outsideHost, []byte("SECRET-HOST-FILE-CONTENT"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		profPath := filepath.Join(projectDir, "kottos.profile.json")
-		script := "ln -s " + outsideHost + " \"$KOTTOS_VOLUME/escape.bin\"; sleep 30"
+		script := "ln -s " + outsideHost + " \"$KOTTOS_VOLUME/escape.bin\"; " +
+			"ln -s " + outsideDir + " \"$KOTTOS_VOLUME/wyniki\"; sleep 30"
 		profJSON := `{"version": 1, "name": "symlink-statedir", "command": ["sh", "-c", ` + mustJSONString(t, script) + `], "permissions": {"tools": ["ln", "sleep"]}}`
 		if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
 			t.Fatal(err)
@@ -1009,19 +1011,23 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 		}
 		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
 
-		realEscape := filepath.Join(openRes.Session.VolumeDir, "escape.bin")
+		realDirLink := filepath.Join(openRes.Session.VolumeDir, "wyniki")
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if _, err := os.Lstat(realEscape); err == nil {
+			if _, err := os.Lstat(realDirLink); err == nil {
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
 
-		// Pass the path through the symlinked StateDir; must still be rejected.
+		// Both direct symlink leaf and intermediate symlinked parent dir under symlinked StateDir must be rejected.
 		viaLink := filepath.Join(stateLink, "volumes", openRes.Session.ID, "escape.bin")
 		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{viaLink}, ArtifactKindArtifact); !errors.Is(err, ErrInvalidArtifact) {
 			t.Fatalf("expected ErrInvalidArtifact via symlinked StateDir, got %v", err)
+		}
+		viaIntermediateDir := filepath.Join(stateLink, "volumes", openRes.Session.ID, "wyniki", "host-only.bin")
+		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{viaIntermediateDir}, ArtifactKindArtifact); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("expected ErrInvalidArtifact via symlinked intermediate dir under symlinked StateDir, got %v", err)
 		}
 	})
 
@@ -1076,11 +1082,142 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 			}
 			// Repeatedly export while sandbox swaps KOTTOS_ARTIFACTS/x.bin.
 			outDir := filepath.Join(t.TempDir(), "exp")
-			if _, err := mgr.ExportEvidence(openRes.Session.ID, outDir); err == nil {
-				if data, rerr := os.ReadFile(filepath.Join(outDir, "artifacts", "x.bin")); rerr == nil && strings.Contains(string(data), hostMarker) {
-					t.Fatalf("ExportEvidence leaked host file content on iteration %d!", i)
+			if res, err := mgr.ExportEvidence(openRes.Session.ID, outDir); err == nil {
+				for _, a := range res.Report.Artifacts {
+					data, rerr := os.ReadFile(filepath.Join(outDir, "artifacts", filepath.FromSlash(a.Path)))
+					if rerr != nil {
+						t.Fatalf("report listed %s but exported file missing: %v", a.Path, rerr)
+					}
+					if strings.Contains(string(data), hostMarker) {
+						t.Fatalf("ExportEvidence leaked host file content on iteration %d!", i)
+					}
+					sum := sha256.Sum256(data)
+					if int64(len(data)) != a.SizeBytes || hex.EncodeToString(sum[:]) != a.SHA256 {
+						t.Fatalf("report metadata mismatch for %s on iteration %d", a.Path, i)
+					}
 				}
 			}
+		}
+	})
+
+	t.Run("secret marker in artifact filename or directory is omitted and rejected", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		secretMarker := "secret-filename-marker-444"
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		script := "printf 'ok' > \"$KOTTOS_ARTIFACTS/clean.png\"; " +
+			"printf 'bad' > \"$KOTTOS_ARTIFACTS/shot-" + secretMarker + ".png\"; " +
+			"mkdir -p \"$KOTTOS_ARTIFACTS/dir-" + secretMarker + "\"; " +
+			"printf 'bad2' > \"$KOTTOS_ARTIFACTS/dir-" + secretMarker + "/out.bin\"; sleep 30"
+		profJSON := `{
+  "version": 1,
+  "name": "secret-filename",
+  "command": ["sh", "-c", ` + mustJSONString(t, script) + `],
+  "env": {"TEST_TOKEN": "` + secretMarker + `"},
+  "permissions": {"tools": ["mkdir", "sleep"]}
+}`
+		if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-secret-fname"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(filepath.Join(openRes.Session.ArtifactsDir, "dir-"+secretMarker, "out.bin")); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		rep, err := mgr.Evidence(openRes.Session.ID)
+		if err != nil {
+			t.Fatalf("evidence: %v", err)
+		}
+		repJSON, _ := json.Marshal(rep)
+		if strings.Contains(string(repJSON), secretMarker) {
+			t.Fatalf("report leaked secret in artifact path/name: %s", string(repJSON))
+		}
+		if rep.ArtifactsCount != 1 || rep.Artifacts[0].Path != "clean.png" {
+			t.Fatalf("expected only clean.png, got %+v", rep.Artifacts)
+		}
+
+		outArchive := filepath.Join(t.TempDir(), "bundle.tar.gz")
+		if _, err := mgr.ExportEvidence(openRes.Session.ID, outArchive); err != nil {
+			t.Fatalf("export tar.gz: %v", err)
+		}
+		for name := range listTarGzEntries(t, outArchive) {
+			if strings.Contains(name, secretMarker) {
+				t.Fatalf("tar.gz leaked secret in entry name: %s", name)
+			}
+		}
+
+		badAttach := filepath.Join(t.TempDir(), "shot-"+secretMarker+".png")
+		if err := os.WriteFile(badAttach, []byte("png"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{badAttach}, ArtifactKindScreenshot); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("expected ErrInvalidArtifact for secret in attached filename, got %v", err)
+		}
+	})
+
+	t.Run("unreadable artifact propagates permission error on Evidence and Export", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses file permissions")
+		}
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		if err := os.WriteFile(profPath, []byte(`{"version": 1, "name": "perm-err", "command": ["sh", "-c", "printf 'x' > \"$KOTTOS_ARTIFACTS/locked.bin\"; sleep 30"], "permissions": {"tools": ["sleep"]}}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-perm-err"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+		locked := filepath.Join(openRes.Session.ArtifactsDir, "locked.bin")
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(locked); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(locked, 0o600) }()
+
+		if _, err := mgr.Evidence(openRes.Session.ID); err == nil {
+			t.Fatalf("expected permission error on Evidence for unreadable artifact")
+		}
+		if _, err := mgr.ExportEvidence(openRes.Session.ID, filepath.Join(t.TempDir(), "exp")); err == nil {
+			t.Fatalf("expected permission error on ExportEvidence for unreadable artifact")
 		}
 	})
 }
