@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410d29457fbce1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Prepare the sandbox
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          mkdir -p ~/.config/kottos
+          printf '{"version": 1, "tool_dirs": ["%s"]}\n' "$(go env GOROOT)" > ~/.config/kottos/policy.json
+      - name: Run tests and vet
+        run: |
+          go test -v ./...
+          go vet ./...
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410d29457fbce1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Package release artifacts
+        run: |
+          ./scripts/package-release.sh \
+            --version "${GITHUB_REF_NAME}" \
+            --commit "${GITHUB_SHA}" \
+            --source-repo "github.com/${GITHUB_REPOSITORY}" \
+            --targets "linux/amd64,linux/arm64" \
+            --with-source \
+            --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: Verify checksums before publishing
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/kottos_${{ github.ref_name }}_linux_amd64.tar.gz
+            dist/kottos_${{ github.ref_name }}_linux_arm64.tar.gz
+            dist/kottos_${{ github.ref_name }}_source.tar.gz
+            dist/SHA256SUMS
+            dist/release-manifest.json
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease=()
+          if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            "${prerelease[@]}" \
+            --title "Nostreka Kottos $TAG" \
+            --generate-notes \
+            "dist/kottos_${TAG}_linux_amd64.tar.gz" \
+            "dist/kottos_${TAG}_linux_arm64.tar.gz" \
+            "dist/kottos_${TAG}_source.tar.gz" \
+            dist/SHA256SUMS \
+            dist/release-manifest.json
+
+  verify:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Prepare clean Linux runner (bubblewrap, no Go toolchain)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy bubblewrap
+          sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Install and verify published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_SHA}/scripts/install.sh" \
+            -o "$work_dir/install.sh"
+          chmod +x "$work_dir/install.sh"
+
+          install_dir="$work_dir/bin"
+          "$work_dir/install.sh" \
+            --repo "$GITHUB_REPOSITORY" \
+            --version "$TAG" \
+            --expected-commit "$GITHUB_SHA" \
+            --expected-protocol 1 \
+            --verify-attestation require \
+            --install-dir "$install_dir"
+
+          "$install_dir/kottos" version --require-protocol 1 --json
+
+          # Negative test 1: incompatible protocol version must fail.
+          if "$install_dir/kottos" version --require-protocol 99 --json; then
+            echo "expected incompatible protocol version to fail" >&2
+            exit 1
+          fi
+          if "$work_dir/install.sh" \
+              --repo "$GITHUB_REPOSITORY" \
+              --version "$TAG" \
+              --expected-protocol 99 \
+              --verify-attestation require \
+              --verify-only; then
+            echo "expected installer to reject incompatible protocol version" >&2
+            exit 1
+          fi
+
+          # Negative test 2: modified release archive must fail checksum verification.
+          tamper_dir="$work_dir/tampered"
+          mkdir -p "$tamper_dir"
+          base_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          archive="kottos_${TAG}_linux_amd64.tar.gz"
+          curl --fail --location --silent --show-error --retry 3 -o "$tamper_dir/$archive" "${base_url}/${archive}"
+          curl --fail --location --silent --show-error --retry 3 -o "$tamper_dir/SHA256SUMS" "${base_url}/SHA256SUMS"
+          printf 'tampered' >> "$tamper_dir/$archive"
+          if "$work_dir/install.sh" \
+              --repo "$GITHUB_REPOSITORY" \
+              --version "$TAG" \
+              --from-dir "$tamper_dir" \
+              --install-dir "$work_dir/tamper-bin"; then
+            echo "expected modified package to fail verification" >&2
+            exit 1
+          fi
+          if [ -e "$work_dir/tamper-bin/kottos" ]; then
+            echo "tampered install must not leave a binary behind" >&2
+            exit 1
+          fi
+
+          # Smoke test installed binary with a standalone profile (no Go toolchain).
+          prof_dir="$work_dir/profile"
+          state_dir="$work_dir/state"
+          mkdir -p "$prof_dir" "$state_dir"
+          cat > "$prof_dir/server.py" <<'EOF'
+          import http.server, os
+          port = int(os.environ["PORT"])
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"ok\n")
+              def log_message(self, *args):
+                  pass
+          http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+          EOF
+          cat > "$prof_dir/kottos.profile.json" <<'EOF'
+          {
+            "version": 1,
+            "name": "release-smoke",
+            "command": ["python3", "server.py"],
+            "healthcheck": {"path": "/healthz", "timeout_seconds": 15}
+          }
+          EOF
+
+          open_json="$("$install_dir/kottos" open "$prof_dir/kottos.profile.json" --state-dir "$state_dir" --request-id rel-open-1 --json)"
+          echo "$open_json"
+          session_id="$(printf '%s' "$open_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print(d["session"]["id"])')"
+          endpoint="$(printf '%s' "$open_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["session"]["endpoint"])')"
+          curl -fsS "$endpoint/healthz"
+          "$install_dir/kottos" status "$session_id" --state-dir "$state_dir" --request-id rel-status-1
+          "$install_dir/kottos" close "$session_id" --state-dir "$state_dir" --request-id rel-close-1 --json

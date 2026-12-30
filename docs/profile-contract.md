@@ -198,4 +198,6 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`.
+
+`kottos version [--require-protocol <n>] [--json]` reports build and source identity (`version`, `commit`, `build_date`, `source_repo`, `protocol_version`, `profile_version`, `go_version`, `os`, `arch`). When `--require-protocol` does not match the binary's `protocol_version`, it exits non-zero with `incompatible_protocol`.

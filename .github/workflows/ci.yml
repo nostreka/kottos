@@ -71,3 +71,63 @@ jobs:
             echo "expected unsupported profile version to fail" >&2
             exit 1
           fi
+      - name: Release packaging and verification checks
+        if: hashFiles('go.mod') != ''
+        run: |
+          work_dir="$(mktemp -d)"
+          trap 'rm -rf "$work_dir"' EXIT
+
+          ./scripts/package-release.sh \
+            --version v0.0.0-ci \
+            --commit "$(git rev-parse HEAD)" \
+            --targets linux/amd64 \
+            --with-source \
+            --out-dir "$work_dir/dist"
+
+          # Verify clean install from packaged release directory.
+          ./scripts/install.sh \
+            --version v0.0.0-ci \
+            --expected-commit "$(git rev-parse HEAD)" \
+            --expected-protocol 1 \
+            --from-dir "$work_dir/dist" \
+            --install-dir "$work_dir/bin"
+
+          "$work_dir/bin/kottos" version --require-protocol 1 --json
+
+          # Verify incompatible protocol version is rejected.
+          if "$work_dir/bin/kottos" version --require-protocol 99 --json; then
+            echo "expected incompatible protocol version to fail" >&2
+            exit 1
+          fi
+          if ./scripts/install.sh \
+              --version v0.0.0-ci \
+              --expected-protocol 99 \
+              --from-dir "$work_dir/dist" \
+              --verify-only; then
+            echo "expected installer to reject incompatible protocol version" >&2
+            exit 1
+          fi
+
+          # Verify modified package archive is rejected and leaves no binary behind.
+          cp -r "$work_dir/dist" "$work_dir/tampered"
+          printf 'tampered' >> "$work_dir/tampered/kottos_v0.0.0-ci_linux_amd64.tar.gz"
+          if ./scripts/install.sh \
+              --version v0.0.0-ci \
+              --from-dir "$work_dir/tampered" \
+              --install-dir "$work_dir/tampered-bin"; then
+            echo "expected modified release package to fail checksum verification" >&2
+            exit 1
+          fi
+          if [ -e "$work_dir/tampered-bin/kottos" ]; then
+            echo "tampered install must not leave a binary behind" >&2
+            exit 1
+          fi
+
+          # Smoke test installed release binary.
+          state_dir="$work_dir/state"
+          mkdir -p "$state_dir"
+          open_json="$("$work_dir/bin/kottos" open examples/hello-app/kottos.profile.json --state-dir "$state_dir" --request-id ci-rel-open-1 --json)"
+          session_id="$(printf '%s' "$open_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print(d["session"]["id"])')"
+          endpoint="$(printf '%s' "$open_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["session"]["endpoint"])')"
+          curl -fsS "$endpoint/healthz"
+          "$work_dir/bin/kottos" close "$session_id" --state-dir "$state_dir" --request-id ci-rel-close-1 --json
