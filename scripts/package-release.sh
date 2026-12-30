@@ -75,8 +75,9 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-  echo "error: --version must be a SemVer tag starting with 'v' (got: $VERSION)" >&2
+SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [[ ! "$VERSION" =~ $SEMVER_RE ]]; then
+  echo "error: --version must be a valid SemVer 2.0.0 tag starting with 'v' (got: $VERSION)" >&2
   exit 1
 fi
 

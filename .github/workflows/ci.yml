@@ -108,6 +108,35 @@ jobs:
             exit 1
           fi
 
+          # Verify invalid SemVer tags are rejected by both packager and installer.
+          for bad_ver in v01.2.3 v1.2.3-rc..1 v1.2.3-01 v1.2.3-; do
+            if ./scripts/package-release.sh --version "$bad_ver" --targets linux/amd64 --out-dir "$work_dir/bad-dist"; then
+              echo "expected packager to reject invalid SemVer $bad_ver" >&2
+              exit 1
+            fi
+            if ./scripts/install.sh --version "$bad_ver" --from-dir "$work_dir/dist" --verify-only; then
+              echo "expected installer to reject invalid SemVer $bad_ver" >&2
+              exit 1
+            fi
+          done
+
+          # Verify missing and malformed release-manifest.json are rejected.
+          cp -r "$work_dir/dist" "$work_dir/no-manifest"
+          rm -f "$work_dir/no-manifest/release-manifest.json"
+          if ./scripts/install.sh --version v0.0.0-ci --from-dir "$work_dir/no-manifest" --install-dir "$work_dir/no-manifest-bin"; then
+            echo "expected missing release-manifest.json to fail verification" >&2
+            exit 1
+          fi
+          test ! -e "$work_dir/no-manifest-bin/kottos"
+
+          cp -r "$work_dir/dist" "$work_dir/bad-manifest"
+          printf '{"version":"v0.0.0-ci","commit":"not-a-sha","source_repo":"github.com/nostreka/kottos","artifacts":{"kottos_v0.0.0-ci_linux_amd64.tar.gz":{"sha256":""}}}\n' > "$work_dir/bad-manifest/release-manifest.json"
+          if ./scripts/install.sh --version v0.0.0-ci --from-dir "$work_dir/bad-manifest" --install-dir "$work_dir/bad-manifest-bin"; then
+            echo "expected malformed release-manifest.json to fail verification" >&2
+            exit 1
+          fi
+          test ! -e "$work_dir/bad-manifest-bin/kottos"
+
           # Verify modified package archive is rejected and leaves no binary behind.
           cp -r "$work_dir/dist" "$work_dir/tampered"
           printf 'tampered' >> "$work_dir/tampered/kottos_v0.0.0-ci_linux_amd64.tar.gz"

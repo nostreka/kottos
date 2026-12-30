@@ -142,8 +142,9 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-  echo "error: version must be a SemVer tag starting with 'v' (got: $VERSION)" >&2
+SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [[ ! "$VERSION" =~ $SEMVER_RE ]]; then
+  echo "error: version must be a valid SemVer 2.0.0 tag starting with 'v' (got: $VERSION)" >&2
   exit 1
 fi
 
@@ -160,24 +161,19 @@ trap cleanup EXIT INT TERM
 ARCHIVE="kottos_${VERSION}_linux_${ARCH}.tar.gz"
 
 if [ -n "$FROM_DIR" ]; then
-  for required in "$ARCHIVE" "SHA256SUMS"; do
+  for required in "$ARCHIVE" "SHA256SUMS" "release-manifest.json"; do
     if [ ! -f "$FROM_DIR/$required" ]; then
       echo "error: missing $required in $FROM_DIR" >&2
       exit 1
     fi
     cp "$FROM_DIR/$required" "$TMP_DIR/$required"
   done
-  if [ -f "$FROM_DIR/release-manifest.json" ]; then
-    cp "$FROM_DIR/release-manifest.json" "$TMP_DIR/release-manifest.json"
-  fi
 else
   BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-  for required in "$ARCHIVE" "SHA256SUMS"; do
+  for required in "$ARCHIVE" "SHA256SUMS" "release-manifest.json"; do
     curl --fail --location --silent --show-error --retry 3 \
       --output "$TMP_DIR/$required" "${BASE_URL}/${required}"
   done
-  curl --fail --location --silent --retry 3 \
-    --output "$TMP_DIR/release-manifest.json" "${BASE_URL}/release-manifest.json" || true
 fi
 
 # Verify archive checksum against SHA256SUMS.
@@ -194,15 +190,30 @@ fi
 
 ACTUAL_ARCHIVE_SHA="$(sha256sum "$TMP_DIR/$ARCHIVE" | awk '{print $1}')"
 
-# If release-manifest.json is present, cross-check archive hash and expected commit.
-MANIFEST_COMMIT=""
-if [ -f "$TMP_DIR/release-manifest.json" ]; then
-  MANIFEST_SHA="$(grep -F "\"$ARCHIVE\"" "$TMP_DIR/release-manifest.json" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)"
-  if [ -n "$MANIFEST_SHA" ] && [ "$MANIFEST_SHA" != "$ACTUAL_ARCHIVE_SHA" ]; then
-    echo "error: release-manifest.json hash mismatch for $ARCHIVE (expected $MANIFEST_SHA, got $ACTUAL_ARCHIVE_SHA)" >&2
-    exit 1
-  fi
-  MANIFEST_COMMIT="$(sed -n 's/^[[:space:]]*"commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_DIR/release-manifest.json" | head -n 1)"
+# Strictly verify release-manifest.json before attestations or binary execution.
+MANIFEST_SHA="$(grep -F "\"$ARCHIVE\"" "$TMP_DIR/release-manifest.json" | sed -n 's/.*"sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)"
+if [ -z "$MANIFEST_SHA" ]; then
+  echo "error: release-manifest.json is missing a valid sha256 entry for $ARCHIVE" >&2
+  exit 1
+fi
+if [ "$MANIFEST_SHA" != "$ACTUAL_ARCHIVE_SHA" ]; then
+  echo "error: release-manifest.json hash mismatch for $ARCHIVE (expected $MANIFEST_SHA, got $ACTUAL_ARCHIVE_SHA)" >&2
+  exit 1
+fi
+MANIFEST_COMMIT="$(sed -n 's/^[[:space:]]*"commit"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' "$TMP_DIR/release-manifest.json" | head -n 1)"
+if [ -z "$MANIFEST_COMMIT" ]; then
+  echo "error: release-manifest.json is missing a valid 40-character commit SHA" >&2
+  exit 1
+fi
+MANIFEST_VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_DIR/release-manifest.json" | head -n 1)"
+if [ "$MANIFEST_VERSION" != "$VERSION" ]; then
+  echo "error: release-manifest.json version mismatch (expected $VERSION, got ${MANIFEST_VERSION:-<empty>})" >&2
+  exit 1
+fi
+MANIFEST_SOURCE_REPO="$(sed -n 's/^[[:space:]]*"source_repo"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP_DIR/release-manifest.json" | head -n 1)"
+if [ "$MANIFEST_SOURCE_REPO" != "github.com/${REPO}" ]; then
+  echo "error: release-manifest.json source_repo mismatch (expected github.com/${REPO}, got ${MANIFEST_SOURCE_REPO:-<empty>})" >&2
+  exit 1
 fi
 
 # Verify GitHub build provenance attestation when enabled.
@@ -228,11 +239,9 @@ if [ "$should_verify_attestation" -eq 1 ]; then
   gh attestation verify "$TMP_DIR/SHA256SUMS" \
     --repo "$REPO" \
     --signer-workflow "${REPO}/.github/workflows/release.yml" >/dev/null
-  if [ -f "$TMP_DIR/release-manifest.json" ]; then
-    gh attestation verify "$TMP_DIR/release-manifest.json" \
-      --repo "$REPO" \
-      --signer-workflow "${REPO}/.github/workflows/release.yml" >/dev/null
-  fi
+  gh attestation verify "$TMP_DIR/release-manifest.json" \
+    --repo "$REPO" \
+    --signer-workflow "${REPO}/.github/workflows/release.yml" >/dev/null
 fi
 
 # Extract only the kottos binary into the temporary directory.
