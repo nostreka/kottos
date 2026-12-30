@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nostreka/kottos/internal/redact"
+	"golang.org/x/sys/unix"
 )
 
 const initArg = "__sandbox-init"
@@ -104,15 +105,39 @@ func runInit() (int, error) {
 			// Kill any remaining background processes in this PID namespace so they
 			// release inherited stdout/stderr descriptors and io.Copy reaches EOF.
 			_ = syscall.Kill(-1, syscall.SIGKILL)
+			select {
+			case <-copyDone:
+			case <-time.After(5 * time.Second):
+			}
+		} else {
+			// Exit code 0 may leave an intentional surviving child; do not kill it.
+			// Wait until EOF or until the pipe buffer is empty (TIOCINQ/FIONREAD == 0),
+			// using SyscallConn so logR stays in Go's netpoller and Close() unblocks io.Copy immediately.
+			if n, ierr := pipeUnreadBytes(logR); ierr != nil || n > 0 {
+				deadline := time.Now().Add(5 * time.Second)
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+			drainWait:
+				for {
+					select {
+					case <-copyDone:
+						break drainWait
+					case <-ticker.C:
+						if n, ierr := pipeUnreadBytes(logR); ierr == nil && n == 0 {
+							break drainWait
+						}
+						if time.Now().After(deadline) {
+							break drainWait
+						}
+					}
+				}
+			}
 		}
-		select {
-		case <-copyDone:
-		case <-time.After(5 * time.Second):
-		}
+		_ = logR.SetReadDeadline(time.Now())
 		_ = logR.Close()
 		select {
 		case <-copyDone:
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 		}
 		_ = logWriter.Close()
 	}
@@ -159,6 +184,26 @@ func runInit() (int, error) {
 		return 127, err
 	}
 	return 0, nil
+}
+
+// pipeUnreadBytes queries the kernel pipe buffer size via SyscallConn so f
+// stays registered with Go's netpoller (unlike f.Fd(), which switches it to
+// blocking mode and prevents Close() from waking a blocked Read()).
+func pipeUnreadBytes(f *os.File) (int, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var (
+		n    int
+		ierr error
+	)
+	if err := rc.Control(func(fd uintptr) {
+		n, ierr = unix.IoctlGetInt(int(fd), unix.TIOCINQ)
+	}); err != nil {
+		return 0, err
+	}
+	return n, ierr
 }
 
 func forward(listener net.Listener, target string) {

@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -121,5 +122,38 @@ func TestCLIEvidenceLifecyclePassFailExportAndExpiry(t *testing.T) {
 	}
 	if errEnv.Error == nil || errEnv.Error.Code != "evidence_expired" {
 		t.Fatalf("expected evidence_expired error code, got: %+v", errEnv)
+	}
+}
+
+func TestCLIExitZeroWithBackgroundChildHoldingStdoutFailsImmediately(t *testing.T) {
+	tmp := t.TempDir()
+	kottosBin := filepath.Join(tmp, "kottos")
+	build := exec.Command("go", "build", "-o", kottosBin, "../../cmd/kottos")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build kottos: %v\n%s", err, out)
+	}
+
+	stateDir := t.TempDir()
+	projectDir := t.TempDir()
+	profPath := filepath.Join(projectDir, "kottos.profile.json")
+	if err := os.WriteFile(profPath, []byte(`{
+  "version": 1,
+  "name": "bg-exit0",
+  "command": ["sh", "-c", "sleep 60 & exit 0"],
+  "permissions": {"tools": ["sleep"]}
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := exec.Command(kottosBin, "open", profPath, "--state-dir", stateDir, "--request-id", "req-bg-exit0", "--json").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected non-zero exit for 'sleep 60 & exit 0', got success:\n%s", string(out))
+	}
+	var env jsonEnvelope
+	if uerr := json.Unmarshal(out, &env); uerr != nil {
+		t.Fatalf("decode error json: %v\n%s", uerr, string(out))
+	}
+	if env.Error == nil || env.Error.Code != "start_failed" {
+		t.Fatalf("expected start_failed error code, got: %+v", env)
 	}
 }

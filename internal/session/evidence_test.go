@@ -971,6 +971,118 @@ func TestEvidenceReviewRegressions(t *testing.T) {
 			t.Fatalf("expected ErrEvidenceExpired after permissions restored, got %v", err)
 		}
 	})
+
+	t.Run("symlinked StateDir still blocks escaping symlink in KOTTOS_VOLUME", func(t *testing.T) {
+		realState := t.TempDir()
+		linkParent := t.TempDir()
+		stateLink := filepath.Join(linkParent, "state-link")
+		if err := os.Symlink(realState, stateLink); err != nil {
+			t.Fatal(err)
+		}
+
+		projectDir := t.TempDir()
+		outsideHost := filepath.Join(t.TempDir(), "host-only.bin")
+		if err := os.WriteFile(outsideHost, []byte("SECRET-HOST-FILE-CONTENT"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		script := "ln -s " + outsideHost + " \"$KOTTOS_VOLUME/escape.bin\"; sleep 30"
+		profJSON := `{"version": 1, "name": "symlink-statedir", "command": ["sh", "-c", ` + mustJSONString(t, script) + `], "permissions": {"tools": ["ln", "sleep"]}}`
+		if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewManager(stateLink)
+		if err != nil {
+			t.Fatalf("NewManager(stateLink): %v", err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-symlink-statedir"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+		realEscape := filepath.Join(openRes.Session.VolumeDir, "escape.bin")
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Lstat(realEscape); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		// Pass the path through the symlinked StateDir; must still be rejected.
+		viaLink := filepath.Join(stateLink, "volumes", openRes.Session.ID, "escape.bin")
+		if _, err := mgr.AddArtifacts(openRes.Session.ID, []string{viaLink}, ArtifactKindArtifact); !errors.Is(err, ErrInvalidArtifact) {
+			t.Fatalf("expected ErrInvalidArtifact via symlinked StateDir, got %v", err)
+		}
+	})
+
+	t.Run("TOCTOU symlink swap race during export and attach never leaks host file", func(t *testing.T) {
+		stateDir := t.TempDir()
+		projectDir := t.TempDir()
+		hostMarker := "HOST-SECRET-TOCTOU-998877"
+		outsideHost := filepath.Join(t.TempDir(), "host-secret.bin")
+		if err := os.WriteFile(outsideHost, []byte(hostMarker), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Rapidly alternate x.bin in both KOTTOS_ARTIFACTS and KOTTOS_VOLUME between a regular file and a symlink to outsideHost.
+		script := "while true; do " +
+			"rm -f \"$KOTTOS_ARTIFACTS/x.bin\" \"$KOTTOS_VOLUME/x.bin\"; " +
+			"printf 'safe' > \"$KOTTOS_ARTIFACTS/x.bin\"; printf 'safe' > \"$KOTTOS_VOLUME/x.bin\"; " +
+			"rm -f \"$KOTTOS_ARTIFACTS/x.bin\" \"$KOTTOS_VOLUME/x.bin\"; " +
+			"ln -s " + outsideHost + " \"$KOTTOS_ARTIFACTS/x.bin\"; ln -s " + outsideHost + " \"$KOTTOS_VOLUME/x.bin\"; " +
+			"done"
+		profPath := filepath.Join(projectDir, "kottos.profile.json")
+		profJSON := `{"version": 1, "name": "toctou-swap", "command": ["sh", "-c", ` + mustJSONString(t, script) + `], "permissions": {"tools": ["rm", "ln"]}}`
+		if err := os.WriteFile(profPath, []byte(profJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		p, err := profile.LoadFile(profPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mgr, err := NewManager(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.CloseStore()
+
+		openRes, err := mgr.Open(context.Background(), OpenOptions{Profile: p, RequestID: "req-toctou"})
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer func() { _, _ = mgr.Close(openRes.Session.ID, "cleanup") }()
+
+		volTarget := filepath.Join(openRes.Session.VolumeDir, "x.bin")
+		for i := 0; i < 40; i++ {
+			// Repeatedly attach from volume while sandbox swaps it.
+			if added, err := mgr.AddArtifacts(openRes.Session.ID, []string{volTarget}, ArtifactKindArtifact); err == nil {
+				for _, a := range added {
+					data, rerr := os.ReadFile(filepath.Join(openRes.Session.ArtifactsDir, filepath.FromSlash(a.Path)))
+					if rerr == nil && strings.Contains(string(data), hostMarker) {
+						t.Fatalf("AddArtifacts leaked host file content on iteration %d!", i)
+					}
+				}
+			}
+			// Repeatedly export while sandbox swaps KOTTOS_ARTIFACTS/x.bin.
+			outDir := filepath.Join(t.TempDir(), "exp")
+			if _, err := mgr.ExportEvidence(openRes.Session.ID, outDir); err == nil {
+				if data, rerr := os.ReadFile(filepath.Join(outDir, "artifacts", "x.bin")); rerr == nil && strings.Contains(string(data), hostMarker) {
+					t.Fatalf("ExportEvidence leaked host file content on iteration %d!", i)
+				}
+			}
+		}
+	})
 }
 
 func mustJSONString(t *testing.T, s string) string {
