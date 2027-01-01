@@ -160,7 +160,7 @@ func NewManager(stateDir string) (*Manager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve state directory: %w", err)
 	}
-	for _, sub := range []string{"sessions", "volumes", "evidence", "images", "uploads"} {
+	for _, sub := range []string{"sessions", "volumes", "evidence", "images", "uploads", "caches"} {
 		if err := os.MkdirAll(filepath.Join(absDir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create state directory: %w", err)
 		}

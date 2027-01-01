@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nostreka/kottos/internal/session"
 )
 
 // project creates a Git worktree with a committed and a new file on the
@@ -31,10 +33,15 @@ func (h *testHost) project() string {
 	return dir
 }
 
+// runPolicy lets runs start on a disk that is almost full.
+func (h *testHost) runPolicy() string {
+	return h.write("policy.json", 0o600, `{"version": 1, "cache": {"min_free_percent": 1}}`)
+}
+
 // runIn runs `kottos run` in dir of the caller's machine.
 func (h *testHost) runIn(dir string, args ...string) (code int, stdout, stderr string) {
 	h.t.Helper()
-	cmd := h.onCaller("CHOSEN=it's $HOME", append([]string{h.kottos, "run"}, args...)...)
+	cmd := h.onCaller("CHOSEN=it's $HOME", append([]string{h.kottos, "run", "--policy", h.runPolicy()}, args...)...)
 	cmd.Dir = dir
 	var out, messages bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &messages
@@ -69,7 +76,7 @@ func TestHostRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	script = `ls -A "$HOME" "$1" 2>&1; ls -d "$3" /run/user 2>/dev/null; [ "$(ls -A "$2" 2>/dev/null | wc -l)" -le 1 ]`
-	if code, out, _ := h.runIn(sub, "sh", "-c", script, "sh", h.dir, home, h.stateDir); code != 0 || out != "/tmp/home:\n\n"+h.dir+":\nproject\n" && out != h.dir+":\nproject\n\n/tmp/home:\n" {
+	if code, out, _ := h.runIn(sub, "sh", "-c", script, "sh", h.dir, home, h.stateDir); code != 0 || out != "/tmp/home:\n.cache\n.cargo\n\n"+h.dir+":\nproject\n" && out != h.dir+":\nproject\n\n/tmp/home:\n.cache\n.cargo\n" {
 		t.Errorf("code %d, the command sees %q", code, out)
 	}
 
@@ -116,7 +123,7 @@ type hostRun struct {
 
 func (h *testHost) startRun(dir string, args ...string) *hostRun {
 	h.t.Helper()
-	r := &hostRun{h: h, client: h.onCaller("", append([]string{h.kottos, "run", "--json"}, args...)...)}
+	r := &hostRun{h: h, client: h.onCaller("", append([]string{h.kottos, "run", "--policy", h.runPolicy(), "--json"}, args...)...)}
 	r.client.Dir = dir
 	messages, err := os.Create(filepath.Join(h.t.TempDir(), "stderr"))
 	if err != nil {
@@ -301,7 +308,7 @@ func processWithArgument(arg string) bool {
 // Without a reader, as in `kottos run ... | head`, the command ends.
 func TestHostRunReaderGone(t *testing.T) {
 	h := newTestHost(t)
-	client := h.onCaller("", h.kottos, "run", "sh", "-c", "while :; do echo line; sleep 0.1; done")
+	client := h.onCaller("", h.kottos, "run", "--policy", h.runPolicy(), "sh", "-c", "while :; do echo line; sleep 0.1; done")
 	client.Dir = h.project()
 	out, err := client.StdoutPipe()
 	if err != nil {
@@ -325,7 +332,7 @@ func TestHostRunSlowReader(t *testing.T) {
 	// More than the buffers on the way hold, but little enough for the command to
 	// end during the pause.
 	const size = 2_500_000
-	client := h.onCaller("", h.kottos, "run", "head", "-c", strconv.Itoa(size), "/dev/zero")
+	client := h.onCaller("", h.kottos, "run", "--policy", h.runPolicy(), "head", "-c", strconv.Itoa(size), "/dev/zero")
 	client.Dir = h.project()
 	out, err := client.StdoutPipe()
 	if err != nil {
@@ -346,7 +353,7 @@ func TestHostRunSlowReader(t *testing.T) {
 func TestRunHere(t *testing.T) {
 	h := newTestHost(t)
 	project := h.project()
-	cmd := exec.Command(h.kottos, "run", "--json", "sh", "-c", "pwd >&2; exit 3")
+	cmd := exec.Command(h.kottos, "run", "--policy", h.runPolicy(), "--json", "sh", "-c", "pwd >&2; exit 3")
 	cmd.Dir = project
 	cmd.Env = append(os.Environ(), hostEnv+"=", "KOTTOS_STATE_DIR="+h.stateDir)
 	var messages bytes.Buffer
@@ -355,6 +362,126 @@ func TestRunHere(t *testing.T) {
 	env := h.decode(out, "run")
 	if cmd.ProcessState.ExitCode() != 3 || !env.OK || env.Host != "" || env.Run.ExitCode != 3 || messages.String() != project+"\n" {
 		t.Errorf("exit %d, stderr %q, %s", cmd.ProcessState.ExitCode(), messages.String(), out)
+	}
+	h.expectNothingLeft()
+}
+
+// Runs of a project share what they leave in ~/.cache, until the tools change.
+func TestHostRunCache(t *testing.T) {
+	h := newTestHost(t)
+	project := h.project()
+	run := func(args ...string) *commandRun {
+		t.Helper()
+		code, out, messages := h.runIn(project, append([]string{"--json"}, args...)...)
+		env := h.decode([]byte(out), args)
+		if code != 0 || env.Run == nil {
+			t.Fatalf("%v: code %d, %s%s", args, code, out, messages)
+		}
+		return env.Run
+	}
+	add := []string{"sh", "-c", `mkdir -p "$GOMODCACHE" && touch "$GOMODCACHE/$1"`, "sh"}
+	// Two runs write at the same time, and the second one starts during the first.
+	const both = `mkdir -p ~/.cache && touch ~/.cache/$1; i=0; while [ $i -lt 200 ]; do [ -e ~/.cache/$2 ] && exit 0; i=$((i+1)); sleep 0.1; done; exit 1`
+	done := make(chan *commandRun)
+	go func() {
+		_, out, _ := h.runIn(project, "--json", "sh", "-c", both, "sh", "a", "b")
+		done <- h.decode([]byte(out), "run").Run
+	}()
+	second := run("sh", "-c", both, "sh", "b", "a")
+	first := <-done
+	if first == nil || first.ExitCode != 0 || first.Cache.Reused == second.Cache.Reused || first.Cache.Toolchain != second.Cache.Toolchain {
+		t.Errorf("unexpected caches %+v, %+v", first, second)
+	}
+	run(append(add, "module")...)
+
+	// Another worktree of the repository uses the same cache.
+	other := h.path("other worktree")
+	if out, err := exec.Command("git", "-C", project, "worktree", "add", "-q", "-b", "other", other).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if code, _, messages := h.runIn(other, "sh", "-c", `cd ~/.cache && ls a b go-mod/module`); code != 0 {
+		t.Errorf("another worktree misses the cache: %s", messages)
+	}
+
+	empty := []string{"sh", "-c", `[ -z "$(find ~ -type f -size +0)" ] && [ ! -e ~/.cache/a ]`}
+	if res := run(append([]string{"--no-cache"}, empty...)...); res.Cache != nil {
+		t.Errorf("unexpected cache %+v", res.Cache)
+	}
+	if res := run(append([]string{"--owner", "somebody"}, empty...)...); res.Cache.Reused || res.Cache.Owner != "somebody" {
+		t.Errorf("unexpected cache %+v", res.Cache)
+	}
+	// A new version of a tool.
+	h.write("tools/rustc", 0o755, "#!/bin/sh\n")
+	h.setHostPath(filepath.Dir(h.kottos) + ":" + h.path("tools"))
+	if res := run(empty...); res.Cache.Reused || res.Cache.Toolchain == first.Cache.Toolchain {
+		t.Errorf("unexpected cache %+v", res.Cache)
+	}
+
+	if got := *h.mustRun("cache", "list").Caches; len(got) != 3 || got[0].Project != project+"/.git" || got[0].InUse {
+		t.Errorf("unexpected caches %+v", got)
+	}
+	if got := h.mustRun("cache", "gc", "--policy", h.runPolicy(), "--max-bytes", "0").CacheGC; len(got.Removed) != 3 || got.StoreBytes != 0 {
+		t.Errorf("unexpected cleanup %+v", got)
+	}
+	if left, err := os.ReadDir(h.stateDir + "/caches"); err != nil || len(left) > 0 {
+		t.Errorf("left: %v, %v", left, err)
+	}
+
+	// Almost no disk has 99% free.
+	run("--request-id", "before", "true")
+	full := h.write("full.json", 0o600, `{"version": 1, "cache": {"min_free_percent": 99}}`)
+	code, out, _ := h.runIn(project, "--json", "--policy", full, "true")
+	if got := h.decode([]byte(out), "run"); code != exitRunFailed || got.Error == nil || got.Error.Code != "disk_full" {
+		t.Errorf("full disk: code %d, %s", code, out)
+	}
+	if code, out, _ := h.runIn(project, "--json", "--policy", full, "--request-id", "before", "true"); code != 0 {
+		t.Errorf("the result of an earlier run: code %d, %s", code, out)
+	}
+	h.expectNothingLeft()
+}
+
+// The cache of a command stays when nobody is connected and everything else goes.
+func TestHostRunCacheAfterLostConnection(t *testing.T) {
+	h := newTestHost(t)
+	project := h.project()
+	script := `echo kept > ~/.cache/file; echo started; i=0; while [ $i -lt 60 ]; do i=$((i+1)); sleep 0.1; done; cat ~/.cache/file; exit 4`
+	run := h.startRun(project, "--request-id", "id", "sh", "-c", script)
+	run.waitFor("started")
+	_ = run.client.Process.Kill()
+	_ = run.client.Wait()
+	h.killSSH(" run ")
+	h.waitUntil("the connection to end", func() bool { return len(h.sshProcesses("")) == 0 })
+
+	gc := func() *session.CacheGCResult {
+		return h.mustRun("cache", "gc", "--policy", h.runPolicy(), "--max-bytes", "0").CacheGC
+	}
+	if got := gc(); len(got.Removed) != 0 || len(got.Kept) != 1 || !got.Kept[0].InUse {
+		t.Errorf("during the command: %+v", got)
+	}
+	again := h.startRun(project, "--request-id", "id")
+	if got := again.end(); !got.OK || got.Run.ExitCode != 4 || got.Run.Cache == nil || again.output() != "started\nkept\n" {
+		t.Errorf("got %s, output %q", again.out.String(), again.output())
+	}
+	if got := gc(); len(got.Removed) != 1 || len(got.Kept) != 0 {
+		t.Errorf("after the command: %+v", got)
+	}
+	h.expectNothingLeft()
+}
+
+// Cargo keeps its downloads, but no credentials or settings.
+func TestHostRunCargoHome(t *testing.T) {
+	h := newTestHost(t)
+	project := h.project()
+	write := `cd ~/.cargo && echo 'token = "made-up"' > credentials.toml && echo '[net]' > config.toml && touch registry/crate git/repository`
+	if code, _, messages := h.runIn(project, "sh", "-c", write); code != 0 {
+		t.Fatalf("code %d, %s", code, messages)
+	}
+	read := `ls ~/.cargo/registry/crate ~/.cargo/git/repository && [ ! -e ~/.cargo/credentials.toml ] && [ ! -e ~/.cargo/config.toml ]`
+	if code, out, messages := h.runIn(project, "sh", "-c", read); code != 0 {
+		t.Errorf("code %d, %s%s", code, out, messages)
+	}
+	if out, err := exec.Command("grep", "-r", "made-up", h.stateDir+"/caches").Output(); err == nil {
+		t.Errorf("the token is still in %s", out)
 	}
 	h.expectNothingLeft()
 }

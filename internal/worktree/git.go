@@ -104,6 +104,52 @@ func toplevel(ctx context.Context, dir string) (string, error) {
 // errLimit stops a pack that exceeds its limit.
 var errLimit = errors.New("limit exceeded")
 
+// Project names the repository of the worktree at dir the same for all its
+// worktrees and, if origin says where it comes from, for all its clones.
+// Otherwise the name is the place of the repository on this machine.
+func Project(ctx context.Context, dir string) (string, error) {
+	g := git{dir: dir}
+	if out, err := g.run(ctx, nil, "config", "--get", "remote.origin.url"); err == nil {
+		if name := projectName(strings.TrimSpace(string(out))); name != "" {
+			return name, nil
+		}
+	}
+	out, err := g.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return strings.TrimSpace(string(out)), err
+}
+
+// projectName returns the address of a remote without protocol, password and
+// the users that do not matter. It is empty when the address alone does not
+// identify a repository.
+func projectName(address string) string {
+	protocol, name, hasProtocol := strings.Cut(address, "://")
+	if !hasProtocol {
+		name = address
+	}
+	host, path, _ := strings.Cut(name, "/")
+	before, after, short := strings.Cut(host, ":") // user@host:path
+	switch {
+	case protocol == "file" || !hasProtocol && !short:
+		if !filepath.IsAbs(name) {
+			return "" // relative to each worktree
+		}
+		return filepath.Clean(name)
+	case strings.Contains(name, "?"):
+		return "" // may hold a secret as well as the name of the repository
+	case !hasProtocol:
+		host, path = before, strings.TrimSuffix(after+"/"+path, "/")
+	}
+	if at := strings.LastIndex(host, "@"); at >= 0 {
+		user, _, _ := strings.Cut(host[:at], ":")
+		host = host[at+1:]
+		// With SSH, a path can start at the home directory of the user.
+		if user != "git" && !strings.HasPrefix(protocol, "http") {
+			host = user + "@" + host
+		}
+	}
+	return host + "/" + strings.TrimSuffix(strings.TrimRight(path, "/"), ".git")
+}
+
 // limitWriter fails before it passes on more than left bytes.
 type limitWriter struct {
 	w        io.Writer

@@ -27,6 +27,7 @@ const (
 	// Files that the owner inherits.
 	ownerOutputFD = 3
 	ownerUploadFD = 4
+	ownerCacheFD  = 5 // absent with --no-cache
 
 	// maxRunOutput keeps a command that prints without end from filling the disk.
 	maxRunOutput = 1 << 30
@@ -42,6 +43,10 @@ type ownedRun struct {
 	UploadDir string     `json:"upload_dir"`
 	ToolDirs  []string   `json:"tool_dirs"`
 	Request   runRequest `json:"request"`
+
+	CacheDir    string              `json:"cache_dir,omitempty"`
+	Cache       *runCache           `json:"cache,omitempty"`
+	CacheLimits sandbox.CacheLimits `json:"cache_limits"`
 }
 
 // serveRun answers run on the host. It starts the command unless the request ID
@@ -132,21 +137,18 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 	if err := json.Unmarshal(header, &req); err != nil {
 		return "", fmt.Errorf("%w: request: %v", session.ErrInvalidOption, err)
 	}
-	policy, err := sandbox.LoadPolicy(flags.Policy)
+	place, err := openPlace(ctx, flags)
 	if err != nil {
 		return "", err
 	}
-	mgr, err := openManager(flags.StateDir)
-	if err != nil {
+	defer place.release() // The owner keeps the locks.
+	// A command that has started needs no more room to return its result.
+	if known, err := place.mgr.OpenRun(reqID, ""); err == nil {
+		_ = known.Output.Close()
+	} else if err := place.openCache(ctx, &req, flags.Owner); err != nil {
 		return "", err
 	}
-	defer mgr.CloseStore()
-	upload, err := mgr.NewUpload(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer upload.Release() // The owner keeps the lock.
-	if _, err := worktree.Receive(ctx, in, runTree(upload), flags.Digest); err != nil {
+	if _, err := worktree.Receive(ctx, in, place.tree(), flags.Digest); err != nil {
 		return "", err
 	}
 	req.Source.SHA256 = flags.Digest // which Receive has checked
@@ -155,7 +157,16 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 		return "", err
 	}
 
-	config, err := json.Marshal(ownedRun{RequestID: reqID, StateDir: mgr.StateDir, UploadDir: upload.Dir, ToolDirs: policy.ToolDirs, Request: req})
+	owned := ownedRun{
+		RequestID: reqID, StateDir: place.mgr.StateDir, UploadDir: place.upload.Dir, ToolDirs: place.toolDirs, Request: req,
+		Cache: place.used, CacheLimits: place.limits,
+	}
+	locks := []*os.File{place.upload.Lock()}
+	if place.cache != nil {
+		owned.CacheDir = place.cache.Dir
+		locks = append(locks, place.cache.Lock())
+	}
+	config, err := json.Marshal(owned)
 	if err != nil {
 		return "", err
 	}
@@ -163,7 +174,7 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 	if err != nil {
 		return "", err
 	}
-	record, err := mgr.CreateRun(reqID, fingerprint)
+	record, err := place.mgr.CreateRun(reqID, fingerprint)
 	if errors.Is(err, os.ErrExist) {
 		return fingerprint, nil
 	}
@@ -172,7 +183,7 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 	}
 	owner := exec.Command(self, runOwnerCommand)
 	owner.Dir = "/"
-	owner.ExtraFiles = []*os.File{record.Output, upload.Lock()}
+	owner.ExtraFiles = append([]*os.File{record.Output}, locks...)
 	owner.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	stdin, err := owner.StdinPipe()
 	if err == nil {
@@ -194,6 +205,7 @@ func ownRun(ctx context.Context, stdin io.Reader) int {
 	// The command must not inherit the locks.
 	syscall.CloseOnExec(ownerOutputFD)
 	syscall.CloseOnExec(ownerUploadFD)
+	syscall.CloseOnExec(ownerCacheFD)
 	output := &runOutputFile{file: os.NewFile(ownerOutputFD, "output")}
 	lock := os.NewFile(ownerUploadFD, "upload")
 	var config ownedRun
@@ -205,9 +217,14 @@ func ownRun(ctx context.Context, stdin io.Reader) int {
 		if err != nil {
 			return nil, err
 		}
-		defer mgr.CloseStore()
-		upload := mgr.AdoptUpload(config.UploadDir, lock)
-		defer upload.Release()
+		place := &runPlace{
+			mgr: mgr, upload: mgr.AdoptUpload(config.UploadDir, lock), toolDirs: config.ToolDirs,
+			limits: config.CacheLimits, used: config.Cache,
+		}
+		if config.CacheDir != "" {
+			place.cache = session.AdoptCache(config.CacheDir, os.NewFile(ownerCacheFD, "cache"))
+		}
+		defer place.finish()
 
 		runCtx, stop := context.WithCancelCause(context.WithoutCancel(ctx))
 		defer stop(nil)
@@ -224,7 +241,7 @@ func ownRun(ctx context.Context, stdin io.Reader) int {
 			}
 		}()
 		mux := remote.NewMux(output)
-		run, err := config.Request.execute(runCtx, upload, config.ToolDirs, mux.Stream(remote.StreamStdout), mux.Stream(remote.StreamStderr))
+		run, err := config.Request.execute(runCtx, place, mux.Stream(remote.StreamStdout), mux.Stream(remote.StreamStderr))
 		if cause := context.Cause(runCtx); cause != nil {
 			return nil, cause
 		}
