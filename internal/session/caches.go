@@ -81,6 +81,15 @@ type OpenedCache struct {
 	lock   *os.File
 }
 
+// Lock protects the cache. A process that inherits it can take over the use with
+// AdoptCache.
+func (c *OpenedCache) Lock() *os.File { return c.lock }
+
+// AdoptCache takes over the use of a cache from the process that has opened it.
+func AdoptCache(dir string, lock *os.File) *OpenedCache {
+	return &OpenedCache{Dir: dir, lock: lock}
+}
+
 // Close ends the use of the cache. GCCaches measures it afterwards.
 func (c *OpenedCache) Close() { _ = c.lock.Close() }
 
@@ -144,25 +153,38 @@ func (m *Manager) Caches(ctx context.Context) ([]Cache, error) {
 // ones until the rest keeps to the limits. Caches in use stay, also when MaxBytes
 // is 0 and nothing else does.
 func (m *Manager) GCCaches(ctx context.Context, limits sandbox.CacheLimits) (*CacheGCResult, error) {
+	measured, err := m.measureCaches(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("measure caches: %w", err)
+	}
+	return m.removeCaches(ctx, measured, limits)
+}
+
+// measureCaches returns the caches by ID that need a new size. This can take a
+// while, so it does not hold up runs that start or end meanwhile.
+func (m *Manager) measureCaches(ctx context.Context) (map[string]Cache, error) {
 	caches, err := m.Caches(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list caches: %w", err)
+		return nil, err
 	}
-	// This can take a while, so it must not hold up others.
 	measured := map[string]Cache{}
 	for _, c := range caches {
-		if !c.measured {
-			if c.Bytes, err = allocatedBytes(c.Path); err != nil {
-				return nil, fmt.Errorf("measure cache: %w", err)
-			}
-			measured[c.id] = c
+		if c.measured {
+			continue
 		}
+		if c.Bytes, err = allocatedBytes(c.Path); err != nil {
+			return nil, err
+		}
+		measured[c.id] = c
 	}
+	return measured, nil
+}
+
+func (m *Manager) removeCaches(ctx context.Context, measured map[string]Cache, limits sandbox.CacheLimits) (*CacheGCResult, error) {
 	free, reserve, err := diskSpace(m.store.cachesDir, limits.MinFreePercent)
 	if err != nil {
 		return nil, err
 	}
-
 	res := &CacheGCResult{}
 	err = m.store.immediate(ctx, func(conn *sql.Conn) error {
 		res.Removed, res.Kept, res.StoreBytes = []Cache{}, []Cache{}, 0
@@ -172,10 +194,11 @@ func (m *Manager) GCCaches(ctx context.Context, limits sandbox.CacheLimits) (*Ca
 		}
 		for i := range caches {
 			c := &caches[i]
-			if now, ok := measured[c.id]; ok {
-				c.Bytes = now.Bytes
-				// A run that is or was there since may have written more.
-				final := !c.InUse && c.UsedAt.Equal(now.UsedAt)
+			// Another cleanup may have finished a newer measurement.
+			if then, ok := measured[c.id]; ok && !c.measured && c.Path == then.Path {
+				c.Bytes = then.Bytes
+				// A run that was there at any time since may have written more.
+				final := !then.InUse && !c.InUse && c.UsedAt.Equal(then.UsedAt)
 				if _, err := conn.ExecContext(ctx, "UPDATE caches SET bytes = ?, measured = ? WHERE id = ?", c.Bytes, final, c.id); err != nil {
 					return err
 				}

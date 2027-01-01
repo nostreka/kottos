@@ -516,15 +516,55 @@ func TestIncompleteCopyIsRemoved(t *testing.T) {
 
 func TestProjectName(t *testing.T) {
 	for address, want := range map[string]string{
-		"https://github.com/example/app.git":            "github.com/example/app",
-		"https://user:secret@github.com/example/app":    "github.com/example/app",
-		"https://github.com/example/app.git?token=hide": "github.com/example/app",
-		"git@github.com:example/app.git":                "github.com/example/app",
-		"ssh://git@example.com:2222/example/app.git/":   "example.com:2222/example/app",
-		"/srv/git/app.git":                              "/srv/git/app",
+		"https://github.com/example/app.git":          "github.com/example/app",
+		"https://user:secret@github.com/example/app":  "github.com/example/app",
+		"git@github.com:example/app.git":              "github.com/example/app",
+		"ssh://git@github.com/example/app.git":        "github.com/example/app",
+		"ssh://git@example.com:2222/example/app.git/": "example.com:2222/example/app",
+		"ada@example.com:app.git":                     "ada@example.com/app",
+		"bob@example.com:app.git":                     "bob@example.com/app",
+		"/srv/git/app.git":                            "/srv/git/app.git",
+		"file:///srv/git/app.git":                     "/srv/git/app.git",
+		// These do not identify a repository.
+		"../upstream.git":                     "",
+		"./a:b/upstream.git":                  "",
+		"file://../upstream.git":              "",
+		"https://example.com/git?repo=secret": "",
 	} {
 		if got := projectName(address); got != want {
 			t.Errorf("%s: got %q, want %q", address, got, want)
 		}
+	}
+}
+
+// The same relative address means another repository in another place.
+func TestProjectWithRelativeOrigin(t *testing.T) {
+	ctx := context.Background()
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	project := func(dir string) string {
+		t.Helper()
+		name, err := Project(ctx, dir)
+		if err != nil || name == "" {
+			t.Fatalf("%s: %q, %v", dir, name, err)
+		}
+		return name
+	}
+	one, two, other := filepath.Join(t.TempDir(), "app"), filepath.Join(t.TempDir(), "app"), filepath.Join(t.TempDir(), "deep", "worktree")
+	for _, dir := range []string{one, two} {
+		git(".", "init", "-q", dir)
+		git(dir, "commit", "-q", "--allow-empty", "-m", "first")
+		git(dir, "remote", "add", "origin", "../upstream.git")
+	}
+	git(one, "worktree", "add", "-q", "-b", "other", other)
+	if project(one) == project(two) {
+		t.Errorf("both are %s", project(one))
+	}
+	if project(one) != project(other) {
+		t.Errorf("the worktree is %s instead of %s", project(other), project(one))
 	}
 }

@@ -105,8 +105,8 @@ func toplevel(ctx context.Context, dir string) (string, error) {
 var errLimit = errors.New("limit exceeded")
 
 // Project names the repository of the worktree at dir the same for all its
-// worktrees and clones: the address of origin without the protocol and the user,
-// or the place of the repository on this machine when it has no origin.
+// worktrees and, if origin says where it comes from, for all its clones.
+// Otherwise the name is the place of the repository on this machine.
 func Project(ctx context.Context, dir string) (string, error) {
 	g := git{dir: dir}
 	if out, err := g.run(ctx, nil, "config", "--get", "remote.origin.url"); err == nil {
@@ -118,19 +118,36 @@ func Project(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// projectName returns the address of a remote without protocol, password and
+// the users that do not matter. It is empty when the address alone does not
+// identify a repository.
 func projectName(address string) string {
-	_, name, hasProtocol := strings.Cut(address, "://")
+	protocol, name, hasProtocol := strings.Cut(address, "://")
 	if !hasProtocol {
 		name = address
 	}
 	host, path, _ := strings.Cut(name, "/")
-	// The user can come with a password.
-	host = host[strings.LastIndex(host, "@")+1:]
-	if before, after, ok := strings.Cut(host, ":"); ok && !hasProtocol { // user@host:path
-		host, path = before, strings.TrimPrefix(after+"/"+path, "/")
+	before, after, short := strings.Cut(host, ":") // user@host:path
+	switch {
+	case protocol == "file" || !hasProtocol && !short:
+		if !filepath.IsAbs(name) {
+			return "" // relative to each worktree
+		}
+		return filepath.Clean(name)
+	case strings.Contains(name, "?"):
+		return "" // may hold a secret as well as the name of the repository
+	case !hasProtocol:
+		host, path = before, strings.TrimSuffix(after+"/"+path, "/")
 	}
-	path, _, _ = strings.Cut(path, "?")
-	return strings.TrimSuffix(strings.TrimRight(host+"/"+path, "/"), ".git")
+	if at := strings.LastIndex(host, "@"); at >= 0 {
+		user, _, _ := strings.Cut(host[:at], ":")
+		host = host[at+1:]
+		// With SSH, a path can start at the home directory of the user.
+		if user != "git" && !strings.HasPrefix(protocol, "http") {
+			host = user + "@" + host
+		}
+	}
+	return host + "/" + strings.TrimSuffix(strings.TrimRight(path, "/"), ".git")
 }
 
 // limitWriter fails before it passes on more than left bytes.

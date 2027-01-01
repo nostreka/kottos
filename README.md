@@ -87,8 +87,12 @@ kottos run --host user@build-host -- sh -c 'pnpm install --frozen-lockfile && pn
 ```
 
 Downloads and compiled packages stay there for the next run of the same project,
-within limits of size, age and free disk space. See [Cache](docs/profile-contract.md#cache)
-and [Commands on a snapshot](docs/profile-contract.md#commands-on-a-snapshot). To
+within limits of size, age and free disk space. See [Cache](docs/profile-contract.md#cache).
+
+A lost connection does not stop the command. `run` reconnects, and with the same
+`--request-id` you can get the result later without running it twice.
+
+See [Commands on a snapshot](docs/profile-contract.md#commands-on-a-snapshot). To
 keep a copy of the worktree and work in it yourself, use `snapshot`. `--host` is
 optional:
 

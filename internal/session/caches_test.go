@@ -165,6 +165,42 @@ func TestCachesGiveWayOnAFullDisk(t *testing.T) {
 	}
 }
 
+// A run that ends while a cleanup measures its cache may have written more.
+func TestCacheGrowsDuringGC(t *testing.T) {
+	ctx := context.Background()
+	mgr := newTestManager(t)
+	busy := openCache(t, mgr, "busy", "tools")
+	early, err := mgr.measureCaches(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(busy.Dir, "data"), make([]byte, testCacheBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	busy.Close()
+	if _, err := mgr.removeCaches(ctx, early, roomy); err != nil {
+		t.Fatal(err)
+	}
+	size := func() int64 {
+		t.Helper()
+		res, err := mgr.GCCaches(ctx, roomy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.StoreBytes
+	}
+	if got := size(); got < testCacheBytes {
+		t.Errorf("the cleanup after the run sees %d bytes", got)
+	}
+	// The early measurement arrives after the final one.
+	if _, err := mgr.removeCaches(ctx, early, roomy); err != nil {
+		t.Fatal(err)
+	}
+	if got := size(); got < testCacheBytes {
+		t.Errorf("an older measurement leaves %d bytes", got)
+	}
+}
+
 // Uses and cleanups at the same time never take a cache away from its user.
 func TestCacheGCDuringUse(t *testing.T) {
 	mgr := newTestManager(t)
