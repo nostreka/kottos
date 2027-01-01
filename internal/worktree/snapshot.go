@@ -92,6 +92,11 @@ func Take(ctx context.Context, dir string, maxBytes int64) (_ *Snapshot, err err
 // Close removes temporary files. The copy and the source stay.
 func (s *Snapshot) Close() { _ = os.RemoveAll(s.tmp) }
 
+// HasDir reports whether the directory, relative to Source, is in the copy.
+func (s *Snapshot) HasDir(name string) bool {
+	return name == "." || slices.Contains(s.names, name)
+}
+
 // Items returns what remote.Pack has to send.
 func (s *Snapshot) Items() []remote.Item {
 	return append([]remote.Item{{Name: ".", Path: s.Source, Files: s.names}}, s.git...)
@@ -361,6 +366,10 @@ func (s *Snapshot) Copy(ctx context.Context, out string) error {
 	return err
 }
 
+// ReceiveBuffer is the size of the buffer in Receive. A bufio.Reader that has at
+// least this size is used as it is, so the caller can read on after the files.
+const ReceiveBuffer = 1 << 20
+
 // Receive unpacks a snapshot into the new directory out and returns its
 // absolute path. The directory appears only when it is complete and has the
 // expected digest.
@@ -383,7 +392,7 @@ func Receive(ctx context.Context, r io.Reader, out, want string) (string, error)
 	}
 	defer lock.Close()
 	err = func() error {
-		r := bufio.NewReaderSize(r, 1<<20)
+		r := bufio.NewReaderSize(r, ReceiveBuffer)
 		tree := filepath.Join(partial, partialTree)
 		if err := os.Mkdir(tree, 0o700); err != nil {
 			return err

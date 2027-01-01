@@ -40,8 +40,11 @@ type initConfig struct {
 }
 
 // RunInit takes over when this process was started by Plan.Start inside an
-// environment, and never returns then. Call it first in main.
+// environment or by Run.Execute, and never returns then. Call it first in main.
 func RunInit() {
+	if len(os.Args) == 2 && os.Args[1] == runArg {
+		os.Exit(superviseRun())
+	}
 	if len(os.Args) != 2 || os.Args[1] != initArg {
 		return
 	}

@@ -74,6 +74,9 @@ type hostClient struct {
 
 func runOnHost(ctx context.Context, host, cmd string, flags parsedFlags, reqID string, streams IO) int {
 	c := hostClient{host: host, cmd: cmd, flags: flags, reqID: reqID, streams: streams}
+	if cmd == "run" {
+		return c.run(ctx)
+	}
 	var env jsonEnvelope
 	var err error
 	if err = remote.ValidateHost(host); err == nil {
@@ -461,6 +464,9 @@ func serveHost(ctx context.Context, flags parsedFlags, reqID string, streams IO)
 		return 0
 	}
 
+	if cmd == "run" {
+		return serveRun(ctx, flags, reqID, streams)
+	}
 	if cmd == "snapshot" {
 		path, err := worktree.Receive(ctx, streams.In, flags.Out, flags.Digest)
 		if err != nil {
