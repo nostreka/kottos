@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -105,49 +106,215 @@ func TestHostRun(t *testing.T) {
 	h.expectNothingLeft()
 }
 
-func TestHostRunInterrupted(t *testing.T) {
+// hostRun is a `kottos run` that is still going.
+type hostRun struct {
+	h        *testHost
+	client   *exec.Cmd
+	out      bytes.Buffer
+	messages string
+}
+
+func (h *testHost) startRun(dir string, args ...string) *hostRun {
+	h.t.Helper()
+	r := &hostRun{h: h, client: h.onCaller("", append([]string{h.kottos, "run", "--json"}, args...)...)}
+	r.client.Dir = dir
+	messages, err := os.Create(filepath.Join(h.t.TempDir(), "stderr"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer messages.Close()
+	r.messages = messages.Name()
+	r.client.Stdout, r.client.Stderr = &r.out, messages
+	if err := r.client.Start(); err != nil {
+		h.t.Fatal(err)
+	}
+	return r
+}
+
+// output is what the command has printed so far.
+func (r *hostRun) output() string {
+	data, _ := os.ReadFile(r.messages)
+	return string(data)
+}
+
+func (r *hostRun) waitFor(text string) {
+	r.h.t.Helper()
+	r.h.waitUntil(text, func() bool { return strings.Contains(r.output(), text) })
+}
+
+func (r *hostRun) end() jsonEnvelope {
+	r.h.t.Helper()
+	_ = r.client.Wait()
+	return r.h.decode(r.out.Bytes(), r.client.Args)
+}
+
+// runOwners lists the processes on the host that own a command.
+func (h *testHost) runOwners() (owners []int) {
+	for _, path := range processesWithEnv(h.t, "KOTTOS_STATE_DIR="+h.stateDir) {
+		dir := filepath.Dir(path)
+		cmdline, _ := os.ReadFile(filepath.Join(dir, "cmdline"))
+		if strings.HasSuffix(string(cmdline), "\x00"+runOwnerCommand+"\x00") {
+			pid, _ := strconv.Atoi(filepath.Base(dir))
+			owners = append(owners, pid)
+		}
+	}
+	return owners
+}
+
+// counting prints an ID of its own and then numbers, so that the output shows a
+// second execution as well as lost or repeated lines.
+const counting = `cat /proc/sys/kernel/random/uuid; i=0; while [ $i -lt 400 ]; do i=$((i+1)); echo $i; sleep 0.01; done; exit 5`
+
+func checkCounting(t *testing.T, output string) (id string) {
+	t.Helper()
+	var lines []string
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if !strings.HasPrefix(line, "kottos: ") {
+			lines = append(lines, line)
+		}
+	}
+	for i, line := range lines[1:] {
+		if line != strconv.Itoa(i+1) {
+			t.Fatalf("line %d is %q", i+1, line)
+		}
+	}
+	if len(lines) != 401 {
+		t.Fatalf("got %d lines", len(lines))
+	}
+	return lines[0]
+}
+
+// A command outlives its connections and its caller and runs only once.
+func TestHostRunLostConnection(t *testing.T) {
 	h := newTestHost(t)
 	project := h.project()
-	// The second process ignores the request to stop.
-	script := `trap 'echo stopping; exit 0' TERM; (trap '' TERM; while :; do sleep 0.1; done) & echo started; while :; do sleep 0.1; done`
-	for want, interrupt := range map[string]func(*os.Process){
-		"connection_failed": func(*os.Process) { h.killSSH(" run ") },
-		"canceled":          func(p *os.Process) { _ = p.Signal(os.Interrupt) },
-		"":                  func(p *os.Process) { _ = p.Kill() },
+
+	run := h.startRun(project, "--request-id", "first", "sh", "-c", counting)
+	for _, line := range []string{"\n50\n", "\n200\n"} {
+		run.waitFor(line)
+		h.killSSH(" run ")
+	}
+	if got := run.end(); !got.OK || got.Run.ExitCode != 5 || got.Run.Snapshot.Source != project {
+		t.Fatalf("unexpected result %s", run.out.String())
+	}
+	id := checkCounting(t, run.output())
+
+	// The same request returns the same result, with and without the command.
+	for _, args := range [][]string{{"sh", "-c", counting}, nil} {
+		again := h.startRun(project, append([]string{"--request-id", "first"}, args...)...)
+		if got := again.end(); !got.OK || got.Run.ExitCode != 5 || checkCounting(t, again.output()) != id {
+			t.Errorf("repeating %q gives %s", args, again.out.String())
+		}
+	}
+
+	// Two callers at once, of which one dies, and a third that comes later.
+	one := h.startRun(project, "--request-id", "second", "sh", "-c", counting)
+	two := h.startRun(project, "--request-id", "second", "sh", "-c", counting)
+	one.waitFor("\n20\n")
+	if owners := h.runOwners(); len(owners) != 1 {
+		t.Errorf("owners %v", owners)
+	}
+	_ = one.client.Process.Kill()
+	_ = one.client.Wait()
+	three := h.startRun(project, "--request-id", "second")
+	if got := two.end(); !got.OK {
+		t.Errorf("the second caller got %s", two.out.String())
+	}
+	if got := three.end(); !got.OK || checkCounting(t, two.output()) != checkCounting(t, three.output()) {
+		t.Errorf("the third caller got %s", three.out.String())
+	}
+
+	h.write("project/sub/new file", 0o644, "changed")
+	for want, args := range map[string][]string{
+		"request_id_conflict": {"--request-id", "first", "sh", "-c", counting},
+		"run_not_found":       {"--request-id", "unknown"},
+		"invalid_arguments":   {"--request-id", "first", "--cancel", "true"},
 	} {
-		client := h.onCaller("", h.kottos, "run", "--json", "sh", "-c", script)
-		client.Dir = project
-		var out bytes.Buffer
-		messages, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
-		if err != nil {
-			t.Fatal(err)
+		if got := h.startRun(project, args...).end(); got.OK || got.Error.Code != want {
+			t.Errorf("%v: got %+v, want %s", args, got.Error, want)
 		}
-		client.Stdout, client.Stderr = &out, messages
-		if err := client.Start(); err != nil {
-			t.Fatal(err)
-		}
-		output := func() string { data, _ := os.ReadFile(messages.Name()); return string(data) }
-		h.waitUntil("the command to start", func() bool { return strings.Contains(output(), "started") })
-		began := time.Now()
-		interrupt(client.Process)
-		_ = client.Wait()
-		_ = messages.Close()
-		if want != "" {
-			if got := h.decode([]byte(out.String()), "run"); got.OK || got.Error.Code != want {
-				t.Errorf("expected %s, got %s", want, out.String())
+	}
+	h.expectNothingLeft()
+}
+
+// stubborn has a second process that ignores the request to stop.
+const stubborn = `trap 'echo stopping; exit 0' TERM; (trap '' TERM; while :; do sleep 0.1; done) & echo started; while :; do sleep 0.1; done`
+
+func TestHostRunStopped(t *testing.T) {
+	for name, test := range map[string]struct {
+		timeout, want, output string
+		stop                  func(*hostRun)
+	}{
+		"ctrl-c": {"1m", "canceled", "stopping", func(r *hostRun) { _ = r.client.Process.Signal(os.Interrupt) }},
+		"ctrl-c without a connection": {"1m", "canceled", "", func(r *hostRun) {
+			r.h.killSSH(" run ")
+			_ = r.client.Process.Signal(os.Interrupt)
+		}},
+		"cancel": {"1m", "canceled", "stopping", func(r *hostRun) {
+			if got := r.h.startRun(r.client.Dir, "--request-id", "id", "--cancel").end(); got.OK || got.Error.Code != "canceled" {
+				r.h.t.Errorf("--cancel gives %+v", got.Error)
 			}
-		}
-		if want == "canceled" && !strings.Contains(output(), "stopping") {
-			t.Errorf("the command could not finish: %q", output())
-		}
-		h.waitUntil("the files on the host to go", func() bool {
-			left, err := os.ReadDir(h.stateDir + "/uploads")
-			return err == nil && len(left) == 0
+		}},
+		"timeout": {"2s", "timeout", "stopping", func(*hostRun) {}},
+		"killed owner": {"1m", "run_lost", "", func(r *hostRun) {
+			for _, pid := range r.h.runOwners() {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newTestHost(t)
+			project := h.project()
+			script := stubborn + " # " + h.dir // tells the processes of the cases apart
+			run := h.startRun(project, "--request-id", "id", "--timeout", test.timeout, "sh", "-c", script)
+			run.waitFor("started")
+			began := time.Now()
+			test.stop(run)
+			if got := run.end(); got.OK || got.Error.Code != test.want || !strings.Contains(run.output(), test.output) {
+				t.Errorf("got %s, output %q", run.out.String(), run.output())
+			}
+			if took := time.Since(began); took > 12*time.Second {
+				t.Errorf("stopping took %s", took)
+			}
+			// Asking again neither starts the command nor changes what is known.
+			if got := h.startRun(project, "--request-id", "id").end(); got.OK || got.Error.Code != test.want {
+				t.Errorf("later the result is %+v", got.Error)
+			}
+			h.waitUntil("all processes of the command to end", func() bool { return !processWithArgument(script) })
+			h.onHost("status") // removes the files of the killed owner
+			h.expectNothingLeft()
 		})
-		if took := time.Since(began); took > 12*time.Second {
-			t.Errorf("stopping after %q took %s", want, took)
+	}
+}
+
+// processWithArgument reports whether a process with this argument runs.
+func processWithArgument(arg string) bool {
+	files, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+	for _, file := range files {
+		if data, _ := os.ReadFile(file); strings.Contains(string(data), "\x00"+arg+"\x00") && !strings.Contains(string(data), "\x00run\x00") {
+			return true
 		}
-		h.waitUntil("ssh to end", func() bool { return len(h.sshProcesses("")) == 0 })
+	}
+	return false
+}
+
+// Without a reader, as in `kottos run ... | head`, the command ends.
+func TestHostRunReaderGone(t *testing.T) {
+	h := newTestHost(t)
+	client := h.onCaller("", h.kottos, "run", "sh", "-c", "while :; do echo line; sleep 0.1; done")
+	client.Dir = h.project()
+	out, err := client.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadFull(out, make([]byte, 5))
+	_ = out.Close()
+	_ = client.Wait()
+	if code := client.ProcessState.ExitCode(); code != exitRunFailed {
+		t.Errorf("exit status %d", code)
 	}
 	h.expectNothingLeft()
 }

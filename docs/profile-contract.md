@@ -225,11 +225,35 @@ The result has `"snapshot"` with `path`, `source`, `head`, `branch`, `sha256`, `
 kottos run --host build-host --env CI=1 go test -race ./...
 ```
 
-- **Output**: stdout and stderr arrive separately while the command runs, and the exit status is that of the command: 127 when it was not found, 128 plus the signal when a signal ended it. When Kottos itself fails, the status is 125. Nothing is stored or redacted. stdin is empty.
+- **Output**: stdout and stderr arrive separately while the command runs, and the exit status is that of the command: 127 when it was not found, 128 plus the signal when a signal ended it. When Kottos itself fails, the status is 125. Nothing is redacted. stdin is empty.
 - **Files**: The command sees the copy at the path that the files have on your machine and starts in the same directory, so paths in messages are right on both. Your worktree never changes. Ignored files are missing, so install dependencies in the same command: `sh -c 'pnpm install && pnpm test'`.
 - **Variables**: The command gets `PATH` of the machine it runs on, `HOME`, `TMPDIR`, `LANG`, `USER` and `LOGNAME`. Add others with `--env <name>`, which takes the value from your environment, or `--env <name>=<value>`. Values do not show in process listings on the host.
 - **Tools**: They are those of the machine. To require the same version as on yours, name a command that prints it, such as `--same-output "go env GOVERSION"`. It runs on both sides first, and if the output differs, `run` fails with `tool_mismatch`. The option can be repeated. Its words are split at spaces, without a shell.
-- **End**: All processes of the command end with it, including those in the background. Ctrl-C, a lost connection or the end of `kottos` stops them with `SIGTERM` and up to 3 seconds to finish. The result of a run whose connection was lost is gone.
+- **End**: All processes of the command end with it, including those in the background. Ctrl-C and the time limit stop them with `SIGTERM` and up to 3 seconds to finish. The limit is one hour, or `--timeout <duration>`. `run` then fails with `canceled` or `timeout`.
+
+### Lost connections and repeated runs
+
+With `--host` the command does not depend on the connection. The host keeps its output and result, readable only by your account there, until 24 hours after its end.
+
+- After a lost connection `run` prints a notice to stderr and reconnects for up to 5 minutes. The output continues where it stopped, without gaps or repeated parts.
+- When `run` gives up with `connection_failed`, or was itself killed, the command goes on. Get its whole output and its result with the same request ID and without a command. Pass your own `--request-id` to know it in any case:
+
+  ```sh
+  kottos run --host build-host --request-id build-1 -- make
+  kottos run --host build-host --request-id build-1            # output and result
+  kottos run --host build-host --request-id build-1 --cancel   # stops it
+  ```
+
+- A request ID starts a command once. Repeating the whole `run` with it returns the output and the result of the first one, also after a failure. With another command, other variables or changed files it fails with `request_id_conflict`. Use a new ID to run something again.
+- `SIGINT`, `SIGTERM` and `SIGHUP` to `kottos` stop the command on the host too, and so does closing its output, as in `kottos run ... | head`. Only a killed `kottos` cannot do that.
+
+| Code | Meaning |
+|---|---|
+| `run_not_found` | The host has started no command with this request ID, or its result was removed. |
+| `run_lost` | Nobody knows how the command ended, because `kottos` on the host was killed or the machine restarted. What it printed until then is returned. It is not started again. |
+| `run_failed` | There is no exit status, for example because the sandbox was killed for using too much memory, or the command printed more than 1 GiB. |
+
+Without `--host` the command ends with `kottos`, and nothing is kept.
 
 With `--json`, stdout has only the envelope and both outputs of the command go to stderr. `"ok"` is `true` whenever the command ran to its end, also with a non-zero `exit_code`:
 
@@ -249,7 +273,7 @@ With `--json`, stdout has only the envelope and both outputs of the command go t
 
 The command needs no profile and no policy, because whoever can start it can sign in there anyway. It still gets a sandbox, which keeps accidents away from the account: an empty home directory, its own `/tmp` and no access to `/run`, other processes, `sudo`, container engines or files outside the copy. `/usr`, `/etc`, `/opt`, `/nix` and the `tool_dirs` of the [policy](#policy) are readable. The network is that of the machine. Programs that create user namespaces themselves, such as bubblewrap or the sandbox of a browser, may not work inside.
 
-The machine needs bubblewrap, cgroup v2 and a systemd user session, which an SSH login starts. Each run has a systemd scope of its own. `resources` in the policy does not apply to it. To limit an account as a whole, set `MemoryMax` or `CPUQuota` on its `user-<uid>.slice`.
+The machine needs bubblewrap, cgroup v2 and a systemd user session. An SSH login starts one, but only `loginctl enable-linger <account>` keeps it, and with it the command, when the last connection is lost. Each run has a systemd scope of its own. `resources` in the policy does not apply to it. To limit an account as a whole, set `MemoryMax` or `CPUQuota` on its `user-<uid>.slice`.
 
 ## Evidence and retention
 

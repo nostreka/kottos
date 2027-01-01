@@ -286,6 +286,10 @@ func hostArgs(cmd string, flags parsedFlags, reqID string, files bool) []string 
 	add("--if-latest", flags.IfLatest)
 	add("--port", flags.Port)
 	add("--digest", flags.Digest)
+	add("--offset", flags.Offset)
+	if flags.Cancel {
+		args = append(args, "--cancel")
+	}
 	return append(append(args, "--"), flags.Args...)
 }
 
