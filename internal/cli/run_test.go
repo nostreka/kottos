@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +148,29 @@ func TestHostRunInterrupted(t *testing.T) {
 			t.Errorf("stopping after %q took %s", want, took)
 		}
 		h.waitUntil("ssh to end", func() bool { return len(h.sshProcesses("")) == 0 })
+	}
+	h.expectNothingLeft()
+}
+
+// A reader that pauses after the command has ended still gets all of its output.
+func TestHostRunSlowReader(t *testing.T) {
+	h := newTestHost(t)
+	// More than the buffers on the way hold, but little enough for the command to
+	// end during the pause.
+	const size = 2_500_000
+	client := h.onCaller("", h.kottos, "run", "head", "-c", strconv.Itoa(size), "/dev/zero")
+	client.Dir = h.project()
+	out, err := client.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(8 * time.Second)
+	n, _ := io.Copy(io.Discard, out)
+	if err := client.Wait(); err != nil || n != size {
+		t.Errorf("got %d of %d bytes, %v", n, size, err)
 	}
 	h.expectNothingLeft()
 }

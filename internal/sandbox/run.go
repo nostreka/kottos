@@ -132,7 +132,6 @@ func (r *Run) Execute(ctx context.Context, stdout, stderr io.Writer) (*RunResult
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	// Ctrl-C in a terminal reaches only this process, which then stops the rest.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.WaitDelay = 5 * time.Second
 	// The configuration holds variables that must not show in process listings.
 	// Afterwards this pipe stays open as long as the command may run.
 	control, err := cmd.StdinPipe()
