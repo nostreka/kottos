@@ -85,10 +85,13 @@ type parsedFlags struct {
 	Host            string
 	Env             []string
 	SameOutput      []string
-	// Files, Port and Digest are set only by another kottos.
+	Timeout         string
+	Cancel          bool
+	// Files, Port, Digest and Offset are set only by another kottos.
 	Files  bool
 	Port   string
 	Digest string
+	Offset string
 	Args   []string
 }
 
@@ -125,6 +128,9 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 	reqID := ensureRequestID(flags.RequestID)
 	if cmd == remote.Command {
 		return serveHost(ctx, flags, reqID, streams)
+	}
+	if cmd == runOwnerCommand {
+		return ownRun(ctx, streams.In)
 	}
 	host := flags.Host
 	if host == "" && cmd != "version" {
@@ -443,7 +449,11 @@ func openManager(stateDir string) (*session.Manager, error) {
 			return nil, err
 		}
 	}
-	return session.NewManager(stateDir)
+	mgr, err := session.NewManager(stateDir)
+	if err == nil {
+		mgr.RemoveOldRuns()
+	}
+	return mgr, err
 }
 
 func defaultProfileSearchDirs() []string {
@@ -480,7 +490,16 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Host = v
 				i = next
-			case "--files", "--port":
+			case "--cancel":
+				flags.Cancel = true
+			case "--timeout":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Timeout = v
+				i = next
+			case "--files", "--port", "--offset":
 				if cmd != remote.Command {
 					return cmd, flags, fmt.Errorf("unknown flag %q", name)
 				}
@@ -492,7 +511,11 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				if err != nil {
 					return cmd, flags, err
 				}
-				flags.Port = v
+				if name == "--offset" {
+					flags.Offset = v
+				} else {
+					flags.Port = v
+				}
 				i = next
 			case "--digest":
 				v, next, err := takeFlagValue(name, value, hasEq, args, i)
@@ -724,6 +747,10 @@ func errorCode(err error) string {
 		return "invalid_artifact"
 	case errors.Is(err, session.ErrRedactionUnavailable):
 		return "redaction_unavailable"
+	case errors.Is(err, session.ErrRunNotFound):
+		return "run_not_found"
+	case errors.Is(err, errRunLost):
+		return "run_lost"
 	case errors.Is(err, session.ErrRequestIDConflict):
 		return "request_id_conflict"
 	case errors.Is(err, session.ErrSessionStarting):
@@ -746,7 +773,7 @@ func errorCode(err error) string {
 		return "sandbox_unavailable"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, sandbox.ErrRunTimeout):
 		return "timeout"
 	case errors.Is(err, session.ErrStartFailed):
 		return "start_failed"
@@ -801,7 +828,8 @@ Usage:
   kottos image list [<name>] [--state-dir <dir>] [--json]
   kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
   kottos snapshot [<dir>] --out <dir> [--max-bytes <n>] [--json]
-  kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--max-bytes <n>] [--policy <file>] [--json] [--] <command> [<argument>...]
+  kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--timeout <duration>] [--max-bytes <n>] [--policy <file>] [--request-id <id>] [--json] [--] <command> [<argument>...]
+  kottos run --request-id <id> --host <destination> [--cancel] [--json]
   kottos version [--require-protocol <n>] [--json]
   kottos connect <session-id> --host <destination> [--json]
 
@@ -822,6 +850,10 @@ Commands:
   output and the exit status are those of the command, or 125 when Kottos fails.
   Ignored files such as node_modules are missing, so install them in the command:
   kottos run --host build-host -- sh -c 'pnpm install && pnpm test'
+  After --timeout (default: 1h) the command is stopped. On another machine it
+  survives a lost connection: run reconnects, and later the same --request-id
+  without a command continues its output and returns the result, or stops it with
+  --cancel. The same --request-id never starts a command twice.
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,

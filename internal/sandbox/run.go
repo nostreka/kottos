@@ -34,6 +34,8 @@ var (
 	// ErrRunFailed means that there is no exit code, because the command could
 	// not be started or something else ended it.
 	ErrRunFailed = errors.New("the command did not finish")
+	// ErrRunTimeout means that the command was stopped at its time limit.
+	ErrRunTimeout = errors.New("the command was stopped at its time limit")
 )
 
 // Run is a trusted command that works on a copy of somebody's files with the

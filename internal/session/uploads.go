@@ -27,6 +27,15 @@ func (m *Manager) NewUpload(ctx context.Context) (*Upload, error) {
 	return &Upload{Dir: filepath.Join(m.store.uploadsDir, dir), mgr: m, lock: lock}, nil
 }
 
+// Lock is the lock that keeps the directory. A process that inherits it can take
+// over the upload with AdoptUpload.
+func (u *Upload) Lock() *os.File { return u.lock }
+
+// AdoptUpload takes over an upload from the process that has received it.
+func (m *Manager) AdoptUpload(dir string, lock *os.File) *Upload {
+	return &Upload{Dir: dir, mgr: m, lock: lock}
+}
+
 // Release removes the files, unless they are the overlay of an active session.
 // Those go when the session ends.
 func (u *Upload) Release() {

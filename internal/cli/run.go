@@ -1,17 +1,21 @@
 package cli
 
 import (
-	"bufio"
-	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/nostreka/kottos/internal/remote"
 	"github.com/nostreka/kottos/internal/sandbox"
@@ -22,6 +26,13 @@ import (
 // exitRunFailed tells a failure of kottos from one of the command, like env,
 // timeout and docker do.
 const exitRunFailed = 125
+
+const (
+	// defaultRunTimeout ends commands whose caller never comes back.
+	defaultRunTimeout = time.Hour
+	// reconnectFor is how long a caller tries to find the host again.
+	reconnectFor = 5 * time.Minute
+)
 
 // commandRun describes a finished command and the files it ran on.
 type commandRun struct {
@@ -50,6 +61,16 @@ type runRequest struct {
 	Dir        string            `json:"dir"`
 	Env        map[string]string `json:"env,omitempty"`
 	SameOutput []sandbox.Output  `json:"same_output,omitempty"`
+	Timeout    time.Duration     `json:"timeout"`
+	Source     runSource         `json:"source"`
+}
+
+// fingerprint tells whether a repeated request ID means the same command on the
+// same files.
+func (req *runRequest) fingerprint() (string, error) {
+	data, err := json.Marshal([]any{req.Command, req.Path, req.Dir, req.Env, req.SameOutput, req.Source.SHA256})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), err
 }
 
 // prepareRun takes the snapshot of a run. The caller has to close it.
@@ -58,9 +79,16 @@ func prepareRun(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, *ru
 		return fmt.Errorf("%w: "+format, append([]any{session.ErrInvalidOption}, args...)...)
 	}
 	if len(flags.Args) == 0 || flags.Args[0] == "" || flags.Args[0][0] == '-' {
-		return nil, nil, usage("usage: kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--max-bytes <n>] [--policy <file>] [--state-dir <dir>] [--host <destination>] [--json] [--] <command> [<argument>...]")
+		return nil, nil, usage("usage: kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--timeout <duration>] [--max-bytes <n>] [--policy <file>] [--request-id <id>] [--state-dir <dir>] [--host <destination>] [--json] [--] <command> [<argument>...]")
 	}
-	req := &runRequest{Command: flags.Args, Env: map[string]string{}}
+	req := &runRequest{Command: flags.Args, Env: map[string]string{}, Timeout: defaultRunTimeout}
+	if flags.Timeout != "" {
+		timeout, err := time.ParseDuration(flags.Timeout)
+		if err != nil || timeout < time.Second {
+			return nil, nil, usage("invalid --timeout %q: expected duration >= 1s (e.g. 30m, 2h)", flags.Timeout)
+		}
+		req.Timeout = timeout
+	}
 	for _, entry := range flags.Env {
 		name, value, given := strings.Cut(entry, "=")
 		if !given {
@@ -101,6 +129,7 @@ func prepareRun(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, *ru
 		return nil, nil, err
 	}
 	req.Path = s.Source
+	req.Source = runSource{Source: s.Source, Head: s.Head, Branch: s.Branch, SHA256: s.SHA256, Files: s.Files, Bytes: s.Bytes}
 	if req.Dir, err = filepath.Rel(s.Source, dir); err == nil && !s.HasDir(req.Dir) {
 		err = usage("%s has no files that belong to the snapshot", dir)
 	}
@@ -112,15 +141,26 @@ func prepareRun(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, *ru
 }
 
 // execute runs the request in an upload directory that holds the tree.
-func (req *runRequest) execute(ctx context.Context, upload *session.Upload, policy *sandbox.Policy, stdout, stderr io.Writer) (*sandbox.RunResult, error) {
+func (req *runRequest) execute(ctx context.Context, upload *session.Upload, toolDirs []string, stdout, stderr io.Writer) (*commandRun, error) {
 	run := sandbox.Run{
 		Command: req.Command, Path: req.Path, Dir: req.Dir, Env: req.Env, SameOutput: req.SameOutput,
-		Tree: runTree(upload), Scratch: filepath.Join(upload.Dir, "tmp"), ToolDirs: policy.ToolDirs,
+		Tree: runTree(upload), Scratch: filepath.Join(upload.Dir, "tmp"), ToolDirs: toolDirs,
 	}
 	if err := os.Mkdir(run.Scratch, 0o700); err != nil {
 		return nil, err
 	}
-	return run.Execute(ctx, stdout, stderr)
+	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
+	defer cancel()
+	res, err := run.Execute(ctx, stdout, stderr)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("%w of %s", sandbox.ErrRunTimeout, req.Timeout)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &commandRun{
+		Command: req.Command, Dir: filepath.Join(req.Path, req.Dir), RunResult: *res, SameOutput: req.SameOutput, Snapshot: &req.Source,
+	}, nil
 }
 
 func runTree(upload *session.Upload) string { return filepath.Join(upload.Dir, "tree") }
@@ -148,6 +188,9 @@ func openRun(ctx context.Context, flags parsedFlags) (policy *sandbox.Policy, up
 func runHere(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
 	stdout, stderr := runOutput(flags, streams)
 	run, err := func() (*commandRun, error) {
+		if flags.Cancel {
+			return nil, fmt.Errorf("%w: --cancel needs --host or %s", session.ErrInvalidOption, hostEnv)
+		}
 		s, req, err := prepareRun(ctx, flags)
 		if err != nil {
 			return nil, err
@@ -161,22 +204,32 @@ func runHere(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 		if err := s.Copy(ctx, runTree(upload)); err != nil {
 			return nil, err
 		}
-		res, err := req.execute(ctx, upload, policy, stdout, stderr)
-		if err != nil {
-			return nil, err
-		}
-		return req.describe(res, s), nil
+		return req.execute(ctx, upload, policy.ToolDirs, stdout, stderr)
 	}()
 	return finishRun(flags, streams, jsonEnvelope{RequestID: reqID, Run: run}, err)
 }
 
-// run runs a command on the host.
+// run runs a command on the host, where it does not depend on the connection.
 func (c hostClient) run(ctx context.Context) int {
-	stdout, stderr := runOutput(c.flags, c.streams)
-	env := jsonEnvelope{RequestID: c.reqID, Host: c.host}
-	run, err := func() (*commandRun, error) {
-		if err := remote.ValidateHost(c.host); err != nil {
-			return nil, err
+	run, err := c.remoteRun(ctx)
+	return finishRun(c.flags, c.streams, jsonEnvelope{RequestID: c.reqID, Host: c.host, Run: run}, err)
+}
+
+func (c hostClient) remoteRun(ctx context.Context) (*commandRun, error) {
+	if err := remote.ValidateHost(c.host); err != nil {
+		return nil, err
+	}
+	r := newRemoteRun(ctx, c)
+	defer r.stop()
+	ctx = r.ctx
+
+	var env *jsonEnvelope
+	var err error
+	begin := func() (*jsonEnvelope, error) { return r.follow(ctx, c.flags.Cancel) }
+	// Without a command, the request ID names one that has already started.
+	if len(c.flags.Args) > 0 || c.flags.RequestID == "" {
+		if c.flags.Cancel {
+			return nil, fmt.Errorf("%w: --cancel takes a --request-id and no command", session.ErrInvalidOption)
 		}
 		s, req, err := prepareRun(ctx, c.flags)
 		if err != nil {
@@ -187,47 +240,130 @@ func (c hostClient) run(ctx context.Context) int {
 		if err != nil {
 			return nil, err
 		}
-		var answer jsonEnvelope
-		call := remote.Call{
-			Host: c.host,
-			Args: hostArgs("run", parsedFlags{StateDir: c.flags.StateDir, Policy: c.flags.Policy, Digest: s.SHA256}, c.reqID, false),
-			Send: func(w io.Writer) error {
-				if _, err := w.Write(append(header, '\n')); err != nil {
-					return err
-				}
-				if err := remote.Pack(ctx, w, s.Items()); err != nil {
-					return fmt.Errorf("%w: send files: %w", worktree.ErrChanged, err)
-				}
-				return nil
-			},
-			Receive: func(r io.Reader) error {
-				data, err := remote.Demux(r, stdout, stderr)
-				if err != nil {
-					return err
-				}
-				if err := json.Unmarshal(data, &answer); err != nil || answer.Error == nil && answer.Run == nil {
-					return fmt.Errorf("%w: unexpected answer from %s", remote.ErrUnavailable, c.host)
-				}
-				return nil
-			},
+		begin = func() (*jsonEnvelope, error) { return r.start(ctx, append(header, '\n'), s) }
+	}
+
+	env, err = begin()
+	lost := time.Now()
+	for wait := time.Second; r.reached && errors.Is(err, remote.ErrConnection) && ctx.Err() == nil && time.Since(lost) < reconnectFor; wait = min(2*wait, 10*time.Second) {
+		if wait == time.Second {
+			fmt.Fprintf(c.streams.Err, "kottos: lost the connection to %s, trying to continue\n", c.host)
 		}
-		if err := call.Run(ctx); err != nil {
-			return nil, err
+		select {
+		case <-ctx.Done():
+			continue
+		case <-time.After(wait):
 		}
-		if answer.Error != nil {
-			return nil, &hostError{*answer.Error}
+		r.reached = false
+		env, err = r.follow(ctx, c.flags.Cancel)
+		if r.reached && errors.Is(err, remote.ErrConnection) {
+			lost, wait = time.Now(), time.Second/2
 		}
-		return req.describe(&answer.Run.RunResult, s), nil
-	}()
-	env.Run = run
-	return finishRun(c.flags, c.streams, env, err)
+		// Nothing has started when the connection was lost before the host had all
+		// files. If it has after all, this finds it instead of starting another.
+		if err == nil && env.Error != nil && env.Error.Code == errorCode(session.ErrRunNotFound) && r.out.Offset == 0 {
+			env, err = begin()
+		}
+		r.reached = true
+	}
+
+	resume := fmt.Sprintf("kottos run --host %s --request-id %s", c.host, c.reqID)
+	if err != nil && ctx.Err() != nil && r.reached {
+		// The request to stop may not have arrived.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if _, stopErr := r.follow(cleanup, true); stopErr != nil {
+			return nil, fmt.Errorf("%w, but the command may still run on %s, because stopping it failed: %v. Stop it with: %s --cancel", ctx.Err(), c.host, stopErr, resume)
+		}
+		return nil, ctx.Err()
+	}
+	if r.reached && errors.Is(err, remote.ErrConnection) {
+		return nil, fmt.Errorf("%w. The command may still run on %s. Get its output and result with: %s", err, c.host, resume)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if env.Error != nil {
+		return nil, &hostError{*env.Error}
+	}
+	return env.Run, nil
 }
 
-func (req *runRequest) describe(res *sandbox.RunResult, s *worktree.Snapshot) *commandRun {
-	return &commandRun{
-		Command: req.Command, Dir: filepath.Join(req.Path, req.Dir), RunResult: *res, SameOutput: req.SameOutput,
-		Snapshot: &runSource{Source: s.Source, Head: s.Head, Branch: s.Branch, SHA256: s.SHA256, Files: s.Files, Bytes: s.Bytes},
+// remoteRun follows one command on a host over one or more connections.
+type remoteRun struct {
+	hostClient
+	ctx  context.Context
+	stop context.CancelFunc
+	out  remote.Demuxer
+	// reached tells that the host has answered a connection.
+	reached bool
+}
+
+func newRemoteRun(ctx context.Context, c hostClient) *remoteRun {
+	// When nobody reads the output any more, as in `kottos run ... | head`, writing
+	// has to fail instead of killing this process, so that it can stop the command.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
+	r := &remoteRun{hostClient: c}
+	r.ctx, r.stop = context.WithCancel(ctx)
+	stdout, stderr := runOutput(c.flags, c.streams)
+	r.out = remote.Demuxer{Stdout: readerGone{stdout, r.stop}, Stderr: readerGone{stderr, r.stop}}
+	return r
+}
+
+// readerGone calls stop when writing fails and drops the rest.
+type readerGone struct {
+	io.Writer
+	stop func()
+}
+
+func (w readerGone) Write(p []byte) (int, error) {
+	if _, err := w.Writer.Write(p); err != nil {
+		w.stop()
 	}
+	return len(p), nil
+}
+
+// start sends the command with its files. The host starts it unless it already
+// knows the request ID.
+func (r *remoteRun) start(ctx context.Context, header []byte, s *worktree.Snapshot) (*jsonEnvelope, error) {
+	flags := parsedFlags{StateDir: r.flags.StateDir, Policy: r.flags.Policy, Digest: s.SHA256}
+	return r.call(ctx, flags, func(w io.Writer) error {
+		if _, err := w.Write(header); err != nil {
+			return err
+		}
+		if err := remote.Pack(ctx, w, s.Items()); err != nil {
+			return fmt.Errorf("%w: send files: %w", worktree.ErrChanged, err)
+		}
+		return nil
+	})
+}
+
+// follow continues the output of a command that has started, or stops it.
+func (r *remoteRun) follow(ctx context.Context, cancel bool) (*jsonEnvelope, error) {
+	flags := parsedFlags{StateDir: r.flags.StateDir, Offset: strconv.FormatInt(r.out.Offset, 10), Cancel: cancel}
+	return r.call(ctx, flags, nil)
+}
+
+func (r *remoteRun) call(ctx context.Context, flags parsedFlags, send func(io.Writer) error) (*jsonEnvelope, error) {
+	var env jsonEnvelope
+	call := remote.Call{
+		Host: r.host, Args: hostArgs("run", flags, r.reqID, false), Send: send,
+		Receive: func(in io.Reader) error {
+			r.reached = true
+			data, err := r.out.Receive(in)
+			if err != nil {
+				return err
+			}
+			if err := json.Unmarshal(data, &env); err != nil || env.Error == nil && env.Run == nil {
+				return fmt.Errorf("%w: unexpected answer from %s", remote.ErrUnavailable, r.host)
+			}
+			return nil
+		},
+	}
+	if err := call.Run(ctx); err != nil {
+		return nil, err
+	}
+	return &env, nil
 }
 
 // runOutput keeps stdout free for the envelope with --json.
@@ -254,51 +390,4 @@ func finishRun(flags parsedFlags, streams IO, env jsonEnvelope, err error) int {
 		writeJSON(streams.Out, env)
 	}
 	return env.Run.ExitCode
-}
-
-// serveRun answers run on the host. A run belongs to its connection: it stops
-// when the caller cancels or is gone.
-func serveRun(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	mux := remote.NewMux(streams.Out)
-	res, err := func() (*sandbox.RunResult, error) {
-		// Receive reads through the same buffer, so that nothing after the files
-		// gets lost in another one.
-		in := bufio.NewReaderSize(streams.In, worktree.ReceiveBuffer)
-		header, err := in.ReadBytes('\n')
-		if err != nil {
-			return nil, fmt.Errorf("receive request: %w", err)
-		}
-		var req runRequest
-		if err := json.Unmarshal(header, &req); err != nil {
-			return nil, fmt.Errorf("%w: request: %v", session.ErrInvalidOption, err)
-		}
-		policy, upload, release, err := openRun(ctx, flags)
-		if err != nil {
-			return nil, err
-		}
-		defer release()
-		if _, err := worktree.Receive(ctx, in, runTree(upload), flags.Digest); err != nil {
-			return nil, err
-		}
-		go func() {
-			_, _ = in.ReadByte() // remote.CancelByte or the end of the connection
-			cancel()
-		}()
-		return req.execute(ctx, upload, policy, mux.Stream(remote.StreamStdout), mux.Stream(remote.StreamStderr))
-	}()
-	// The caller knows everything else about the run.
-	env := jsonEnvelope{OK: err == nil, RequestID: reqID, Command: "run"}
-	if err == nil {
-		env.Run = &commandRun{RunResult: *res}
-	} else {
-		env.Error = &jsonError{Code: errorCode(err), Message: err.Error()}
-	}
-	var answer bytes.Buffer
-	writeJSON(&answer, env)
-	if _, err := mux.Stream(remote.StreamAnswer).Write(answer.Bytes()); err != nil {
-		return 1
-	}
-	return 0
 }
