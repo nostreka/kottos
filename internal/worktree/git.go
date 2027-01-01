@@ -104,6 +104,35 @@ func toplevel(ctx context.Context, dir string) (string, error) {
 // errLimit stops a pack that exceeds its limit.
 var errLimit = errors.New("limit exceeded")
 
+// Project names the repository of the worktree at dir the same for all its
+// worktrees and clones: the address of origin without the protocol and the user,
+// or the place of the repository on this machine when it has no origin.
+func Project(ctx context.Context, dir string) (string, error) {
+	g := git{dir: dir}
+	if out, err := g.run(ctx, nil, "config", "--get", "remote.origin.url"); err == nil {
+		if name := projectName(strings.TrimSpace(string(out))); name != "" {
+			return name, nil
+		}
+	}
+	out, err := g.run(ctx, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	return strings.TrimSpace(string(out)), err
+}
+
+func projectName(address string) string {
+	_, name, hasProtocol := strings.Cut(address, "://")
+	if !hasProtocol {
+		name = address
+	}
+	host, path, _ := strings.Cut(name, "/")
+	// The user can come with a password.
+	host = host[strings.LastIndex(host, "@")+1:]
+	if before, after, ok := strings.Cut(host, ":"); ok && !hasProtocol { // user@host:path
+		host, path = before, strings.TrimPrefix(after+"/"+path, "/")
+	}
+	path, _, _ = strings.Cut(path, "?")
+	return strings.TrimSuffix(strings.TrimRight(host+"/"+path, "/"), ".git")
+}
+
 // limitWriter fails before it passes on more than left bytes.
 type limitWriter struct {
 	w        io.Writer

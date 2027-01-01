@@ -559,13 +559,20 @@ func copyFile(src, dst string, perm fs.FileMode) error {
 	return errors.Join(err, out.Close())
 }
 
+// allocatedBytes skips what disappears meanwhile or cannot be read.
 func allocatedBytes(root string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -579,12 +586,14 @@ func allocatedBytes(root string) (int64, error) {
 
 // LockDir takes an exclusive lock on a directory. It fails with EWOULDBLOCK
 // when another process holds it. Closing the file or exiting releases it.
-func LockDir(path string) (*os.File, error) {
+func LockDir(path string) (*os.File, error) { return lockDir(path, syscall.LOCK_EX) }
+
+func lockDir(path string, how int) (*os.File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		return nil, err
 	}

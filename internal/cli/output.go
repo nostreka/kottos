@@ -71,6 +71,8 @@ func writeResult(streams IO, asJSON bool, env jsonEnvelope) int {
 		}
 		fmt.Fprintf(streams.Out, "files:      %d (%d bytes)\n", s.Files, s.Bytes)
 		fmt.Fprintf(streams.Out, "sha256:     %s\n", s.SHA256)
+	case "cache":
+		printCacheResult(streams.Out, env)
 	case "image":
 		printImageResult(streams.Out, env)
 	}

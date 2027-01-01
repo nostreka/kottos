@@ -513,3 +513,18 @@ func TestIncompleteCopyIsRemoved(t *testing.T) {
 		t.Errorf("empty leftover: %v", err)
 	}
 }
+
+func TestProjectName(t *testing.T) {
+	for address, want := range map[string]string{
+		"https://github.com/example/app.git":            "github.com/example/app",
+		"https://user:secret@github.com/example/app":    "github.com/example/app",
+		"https://github.com/example/app.git?token=hide": "github.com/example/app",
+		"git@github.com:example/app.git":                "github.com/example/app",
+		"ssh://git@example.com:2222/example/app.git/":   "example.com:2222/example/app",
+		"/srv/git/app.git":                              "/srv/git/app",
+	} {
+		if got := projectName(address); got != want {
+			t.Errorf("%s: got %q, want %q", address, got, want)
+		}
+	}
+}

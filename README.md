@@ -86,7 +86,9 @@ kottos run --host user@build-host go test ./...
 kottos run --host user@build-host -- sh -c 'pnpm install --frozen-lockfile && pnpm test'
 ```
 
-See [Commands on a snapshot](docs/profile-contract.md#commands-on-a-snapshot). To
+Downloads and compiled packages stay there for the next run of the same project,
+within limits of size, age and free disk space. See [Cache](docs/profile-contract.md#cache)
+and [Commands on a snapshot](docs/profile-contract.md#commands-on-a-snapshot). To
 keep a copy of the worktree and work in it yourself, use `snapshot`. `--host` is
 optional:
 
@@ -98,12 +100,12 @@ See [Snapshots of a worktree](docs/profile-contract.md#snapshots-of-a-worktree).
 
 ### Options
 
-All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `snapshot`, `run`, `version`) support:
+All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `cache`, `snapshot`, `run`, `version`) support:
 
 - `--host <destination>`: run the command on that machine over SSH (default: `KOTTOS_HOST`, which `version` ignores)
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; see [Retries and recovery](docs/profile-contract.md#retries-and-recovery))
 - `--json`: machine-readable JSON output for both success and error responses
-- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), redacted session logs, per-session volumes, post-close evidence bundles, and the image store
+- `--state-dir <dir>`: override the session state directory (default: `$XDG_STATE_HOME/kottos` or `~/.local/state/kottos`, or `KOTTOS_STATE_DIR`); holds the SQLite state database (`kottos.db`), redacted session logs, per-session volumes, post-close evidence bundles, the image store, and the caches of `run`
 - `--overlay <path>`: attach a local directory path to `open`, read-only (passed as `KOTTOS_OVERLAY`, content digest recorded in evidence)
 - `--policy <file>`: what profiles may request on `open` (default: `~/.config/kottos/policy.json`)
 - `--owner <name>`: session owner recorded in SQLite and passed as `KOTTOS_OWNER` (default: current OS user)

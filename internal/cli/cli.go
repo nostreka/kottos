@@ -56,6 +56,8 @@ type jsonEnvelope struct {
 	Image         *session.Image          `json:"image,omitempty"`
 	Images        *[]session.Image        `json:"images,omitempty"`
 	GC            *session.ImageGCResult  `json:"gc,omitempty"`
+	Caches        *[]session.Cache        `json:"caches,omitempty"`
+	CacheGC       *session.CacheGCResult  `json:"cache_gc,omitempty"`
 	Snapshot      *worktree.Snapshot      `json:"snapshot,omitempty"`
 	Run           *commandRun             `json:"run,omitempty"`
 	Error         *jsonError              `json:"error,omitempty"`
@@ -85,6 +87,7 @@ type parsedFlags struct {
 	Host            string
 	Env             []string
 	SameOutput      []string
+	NoCache         bool
 	// Files, Port and Digest are set only by another kottos.
 	Files  bool
 	Port   string
@@ -131,7 +134,7 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 		// Installers ask a binary for its own version, whatever the environment.
 		host = os.Getenv(hostEnv)
 	}
-	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image", "snapshot", "run"}, cmd) {
+	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image", "cache", "snapshot", "run"}, cmd) {
 		return runOnHost(ctx, host, cmd, flags, reqID, streams)
 	}
 	return runCommand(ctx, cmd, flags, reqID, streams)
@@ -160,6 +163,9 @@ func runCommand(ctx context.Context, cmd string, flags parsedFlags, reqID string
 	case "image":
 		return runImage(ctx, flags, reqID, streams)
 
+	case "cache":
+		return runCacheCommand(ctx, flags, reqID, streams)
+
 	case "snapshot":
 		return runSnapshot(ctx, flags, reqID, streams)
 
@@ -167,7 +173,7 @@ func runCommand(ctx context.Context, cmd string, flags parsedFlags, reqID string
 		return runHere(ctx, flags, reqID, streams)
 
 	default:
-		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, snapshot, run, version, or help)", cmd))
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, cache, snapshot, run, version, or help)", cmd))
 	}
 }
 
@@ -501,6 +507,8 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Digest = v
 				i = next
+			case "--no-cache":
+				flags.NoCache = true
 			case "--all", "-a":
 				flags.All = true
 			case "--help", "-h":
@@ -726,6 +734,8 @@ func errorCode(err error) string {
 		return "redaction_unavailable"
 	case errors.Is(err, session.ErrRequestIDConflict):
 		return "request_id_conflict"
+	case errors.Is(err, session.ErrDiskFull):
+		return "disk_full"
 	case errors.Is(err, session.ErrSessionStarting):
 		return "session_starting"
 	case errors.Is(err, session.ErrBusy):
@@ -800,8 +810,10 @@ Usage:
   kottos image promote <name>@<id> [--if-latest <id>|none] [--state-dir <dir>] [--json]
   kottos image list [<name>] [--state-dir <dir>] [--json]
   kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
+  kottos cache list [--state-dir <dir>] [--json]
+  kottos cache gc [--max-bytes <n>] [--policy <file>] [--state-dir <dir>] [--json]
   kottos snapshot [<dir>] --out <dir> [--max-bytes <n>] [--json]
-  kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--max-bytes <n>] [--policy <file>] [--json] [--] <command> [<argument>...]
+  kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--no-cache] [--owner <name>] [--max-bytes <n>] [--policy <file>] [--json] [--] <command> [<argument>...]
   kottos version [--require-protocol <n>] [--json]
   kottos connect <session-id> --host <destination> [--json]
 
@@ -822,6 +834,7 @@ Commands:
   output and the exit status are those of the command, or 125 when Kottos fails.
   Ignored files such as node_modules are missing, so install them in the command:
   kottos run --host build-host -- sh -c 'pnpm install && pnpm test'
+  Downloads and compiled packages stay in a cache for the next run of the project.
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,

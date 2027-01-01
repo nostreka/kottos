@@ -11,12 +11,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nostreka/kottos/internal/profile"
 )
 
 // PolicyVersion is the only supported policy version.
 const PolicyVersion = 1
+
+// maxCacheAgeSeconds is a hundred years.
+const maxCacheAgeSeconds = 100 * 365 * 24 * 60 * 60
 
 var (
 	// ErrDenied means that the environment asked for more than it may use.
@@ -49,10 +53,40 @@ type Policy struct {
 	DefaultEvidenceTTLSeconds int `json:"default_evidence_ttl_seconds,omitempty"`
 	// MaxEvidenceTTLSeconds caps the post-close evidence retention duration.
 	MaxEvidenceTTLSeconds int `json:"max_evidence_ttl_seconds,omitempty"`
+	// Cache limits what runs keep for later ones.
+	Cache CacheLimits `json:"cache,omitzero"`
 
 	// SourcePath is the resolved path of the loaded file.
 	SourcePath string `json:"-"`
 }
+
+// CacheLimits bounds the caches of a state directory. Zero values stand for the
+// defaults, which WithDefaults fills in.
+type CacheLimits struct {
+	// MaxBytes is the size of all caches together.
+	MaxBytes int64 `json:"max_bytes,omitempty"`
+	// MaxAgeSeconds is how long a cache stays after its last use.
+	MaxAgeSeconds int64 `json:"max_age_seconds,omitempty"`
+	// MinFreePercent is the part of the disk that has to be free before a run.
+	MinFreePercent int `json:"min_free_percent,omitempty"`
+}
+
+// WithDefaults replaces the limits that are not set.
+func (l CacheLimits) WithDefaults() CacheLimits {
+	if l.MaxBytes == 0 {
+		l.MaxBytes = 20 << 30
+	}
+	if l.MaxAgeSeconds == 0 {
+		l.MaxAgeSeconds = 7 * 24 * 60 * 60
+	}
+	if l.MinFreePercent == 0 {
+		l.MinFreePercent = 20
+	}
+	return l
+}
+
+// MaxAge is how long a cache stays after its last use.
+func (l CacheLimits) MaxAge() time.Duration { return time.Duration(l.MaxAgeSeconds) * time.Second }
 
 // DefaultPolicyPath returns the per-user policy location.
 func DefaultPolicyPath() (string, error) {
@@ -133,6 +167,9 @@ func (p *Policy) validate() error {
 	}
 	if p.DefaultEvidenceTTLSeconds > 0 && p.MaxEvidenceTTLSeconds > 0 && p.DefaultEvidenceTTLSeconds > p.MaxEvidenceTTLSeconds {
 		return fmt.Errorf("default_evidence_ttl_seconds (%d) exceeds max_evidence_ttl_seconds (%d)", p.DefaultEvidenceTTLSeconds, p.MaxEvidenceTTLSeconds)
+	}
+	if c := p.Cache; c.MaxBytes < 0 || c.MaxAgeSeconds < 0 || c.MaxAgeSeconds > maxCacheAgeSeconds || c.MinFreePercent < 0 || c.MinFreePercent > 99 {
+		return fmt.Errorf("cache limits must be >= 0, with max_age_seconds up to %d and min_free_percent up to 99", maxCacheAgeSeconds)
 	}
 	return p.Resources.Validate()
 }

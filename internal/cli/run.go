@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/nostreka/kottos/internal/remote"
@@ -28,8 +31,17 @@ type commandRun struct {
 	Command []string `json:"command"`
 	Dir     string   `json:"dir"`
 	sandbox.RunResult
+	// Cache is absent with --no-cache.
+	Cache      *runCache        `json:"cache,omitempty"`
 	SameOutput []sandbox.Output `json:"same_output,omitempty"`
 	Snapshot   *runSource       `json:"snapshot,omitempty"`
+}
+
+// runCache says which cache the command used.
+type runCache struct {
+	session.CacheKey
+	// Reused is false for the first run with this cache.
+	Reused bool `json:"reused"`
 }
 
 // runSource identifies the files, which are gone after the run.
@@ -50,6 +62,8 @@ type runRequest struct {
 	Dir        string            `json:"dir"`
 	Env        map[string]string `json:"env,omitempty"`
 	SameOutput []sandbox.Output  `json:"same_output,omitempty"`
+	// Project names the cache to use. It is empty with --no-cache.
+	Project string `json:"project,omitempty"`
 }
 
 // prepareRun takes the snapshot of a run. The caller has to close it.
@@ -58,7 +72,7 @@ func prepareRun(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, *ru
 		return fmt.Errorf("%w: "+format, append([]any{session.ErrInvalidOption}, args...)...)
 	}
 	if len(flags.Args) == 0 || flags.Args[0] == "" || flags.Args[0][0] == '-' {
-		return nil, nil, usage("usage: kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--max-bytes <n>] [--policy <file>] [--state-dir <dir>] [--host <destination>] [--json] [--] <command> [<argument>...]")
+		return nil, nil, usage("usage: kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--no-cache] [--owner <name>] [--max-bytes <n>] [--policy <file>] [--state-dir <dir>] [--host <destination>] [--json] [--] <command> [<argument>...]")
 	}
 	req := &runRequest{Command: flags.Args, Env: map[string]string{}}
 	for _, entry := range flags.Env {
@@ -104,6 +118,9 @@ func prepareRun(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, *ru
 	if req.Dir, err = filepath.Rel(s.Source, dir); err == nil && !s.HasDir(req.Dir) {
 		err = usage("%s has no files that belong to the snapshot", dir)
 	}
+	if err == nil && !flags.NoCache {
+		req.Project, err = worktree.Project(ctx, s.Source)
+	}
 	if err != nil {
 		s.Close()
 		return nil, nil, err
@@ -111,37 +128,108 @@ func prepareRun(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, *ru
 	return s, req, nil
 }
 
-// execute runs the request in an upload directory that holds the tree.
-func (req *runRequest) execute(ctx context.Context, upload *session.Upload, policy *sandbox.Policy, stdout, stderr io.Writer) (*sandbox.RunResult, error) {
+// runPlace is where a run keeps its files.
+type runPlace struct {
+	policy *sandbox.Policy
+	mgr    *session.Manager
+	upload *session.Upload
+	cache  *session.OpenedCache
+	used   *runCache
+}
+
+// open prepares the directories of a run, unless the disk is too full for one.
+func (req *runRequest) open(ctx context.Context, flags parsedFlags) (_ *runPlace, err error) {
+	p := &runPlace{}
+	if p.policy, err = sandbox.LoadPolicy(flags.Policy); err != nil {
+		return nil, err
+	}
+	if p.mgr, err = openManager(flags.StateDir); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			p.close()
+		}
+	}()
+	// Caches make room for the run.
+	limits := p.policy.Cache.WithDefaults()
+	if _, err := p.mgr.GCCaches(ctx, limits); err != nil {
+		return nil, err
+	}
+	if err := p.mgr.RequireFreeSpace(limits.MinFreePercent); err != nil {
+		return nil, err
+	}
+	if req.Project != "" {
+		path := req.Env["PATH"]
+		if path == "" {
+			path = os.Getenv("PATH")
+		}
+		key := session.CacheKey{Owner: flags.Owner, Project: req.Project, Toolchain: toolchain(path)}
+		if p.cache, err = p.mgr.OpenCache(ctx, key); err != nil {
+			return nil, err
+		}
+		p.used = &runCache{CacheKey: p.cache.Key, Reused: p.cache.Reused}
+	}
+	p.upload, err = p.mgr.NewUpload(ctx)
+	return p, err
+}
+
+// close removes everything but the cache.
+func (p *runPlace) close() {
+	if p.upload != nil {
+		p.upload.Release()
+	}
+	if p.cache != nil {
+		p.cache.Close()
+		// Also after an interrupted run. What fails here is done by the next one.
+		_, _ = p.mgr.GCCaches(context.Background(), p.policy.Cache.WithDefaults())
+	}
+	_ = p.mgr.CloseStore()
+}
+
+func (p *runPlace) tree() string { return filepath.Join(p.upload.Dir, "tree") }
+
+// execute runs the request on the files in the tree.
+func (req *runRequest) execute(ctx context.Context, p *runPlace, stdout, stderr io.Writer) (*commandRun, error) {
 	run := sandbox.Run{
 		Command: req.Command, Path: req.Path, Dir: req.Dir, Env: req.Env, SameOutput: req.SameOutput,
-		Tree: runTree(upload), Scratch: filepath.Join(upload.Dir, "tmp"), ToolDirs: policy.ToolDirs,
+		Tree: p.tree(), Scratch: filepath.Join(p.upload.Dir, "tmp"), ToolDirs: p.policy.ToolDirs,
+	}
+	if p.cache != nil {
+		run.Cache = p.cache.Dir
 	}
 	if err := os.Mkdir(run.Scratch, 0o700); err != nil {
 		return nil, err
 	}
-	return run.Execute(ctx, stdout, stderr)
+	res, err := run.Execute(ctx, stdout, stderr)
+	if err != nil {
+		return nil, err
+	}
+	return &commandRun{RunResult: *res, Cache: p.used}, nil
 }
 
-func runTree(upload *session.Upload) string { return filepath.Join(upload.Dir, "tree") }
+// cachedTools fill caches with what depends on their version.
+var cachedTools = []string{"go", "gcc", "cc", "c++", "clang", "rustc", "cargo", "node", "npm", "pnpm", "yarn", "bun", "python3", "java"}
 
-// openRun prepares a directory that is removed by release.
-func openRun(ctx context.Context, flags parsedFlags) (policy *sandbox.Policy, upload *session.Upload, release func(), err error) {
-	if policy, err = sandbox.LoadPolicy(flags.Policy); err != nil {
-		return nil, nil, nil, err
+// toolchain identifies the system and the tools in path without running them. An
+// update gives a tool another place, size or time.
+func toolchain(path string) string {
+	h := sha256.New()
+	release, _ := os.ReadFile("/etc/os-release")
+	fmt.Fprintf(h, "%s %q\n", runtime.GOARCH, release)
+	for _, name := range cachedTools {
+		for _, dir := range filepath.SplitList(path) {
+			file, err := filepath.EvalSymlinks(filepath.Join(dir, name))
+			if err != nil {
+				continue
+			}
+			if info, err := os.Stat(file); err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+				fmt.Fprintf(h, "%s %q %d %d\n", name, file, info.Size(), info.ModTime().UnixNano())
+				break
+			}
+		}
 	}
-	mgr, err := openManager(flags.StateDir)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if upload, err = mgr.NewUpload(ctx); err != nil {
-		_ = mgr.CloseStore()
-		return nil, nil, nil, err
-	}
-	return policy, upload, func() {
-		upload.Release()
-		_ = mgr.CloseStore()
-	}, nil
+	return hex.EncodeToString(h.Sum(nil))[:12]
 }
 
 // runHere runs a command on this machine.
@@ -153,15 +241,15 @@ func runHere(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 			return nil, err
 		}
 		defer s.Close()
-		policy, upload, release, err := openRun(ctx, flags)
+		place, err := req.open(ctx, flags)
 		if err != nil {
 			return nil, err
 		}
-		defer release()
-		if err := s.Copy(ctx, runTree(upload)); err != nil {
+		defer place.close()
+		if err := s.Copy(ctx, place.tree()); err != nil {
 			return nil, err
 		}
-		res, err := req.execute(ctx, upload, policy, stdout, stderr)
+		res, err := req.execute(ctx, place, stdout, stderr)
 		if err != nil {
 			return nil, err
 		}
@@ -190,7 +278,7 @@ func (c hostClient) run(ctx context.Context) int {
 		var answer jsonEnvelope
 		call := remote.Call{
 			Host: c.host,
-			Args: hostArgs("run", parsedFlags{StateDir: c.flags.StateDir, Policy: c.flags.Policy, Digest: s.SHA256}, c.reqID, false),
+			Args: hostArgs("run", parsedFlags{StateDir: c.flags.StateDir, Policy: c.flags.Policy, Owner: c.flags.Owner, Digest: s.SHA256}, c.reqID, false),
 			Send: func(w io.Writer) error {
 				if _, err := w.Write(append(header, '\n')); err != nil {
 					return err
@@ -217,15 +305,15 @@ func (c hostClient) run(ctx context.Context) int {
 		if answer.Error != nil {
 			return nil, &hostError{*answer.Error}
 		}
-		return req.describe(&answer.Run.RunResult, s), nil
+		return req.describe(answer.Run, s), nil
 	}()
 	env.Run = run
 	return finishRun(c.flags, c.streams, env, err)
 }
 
-func (req *runRequest) describe(res *sandbox.RunResult, s *worktree.Snapshot) *commandRun {
+func (req *runRequest) describe(res *commandRun, s *worktree.Snapshot) *commandRun {
 	return &commandRun{
-		Command: req.Command, Dir: filepath.Join(req.Path, req.Dir), RunResult: *res, SameOutput: req.SameOutput,
+		Command: req.Command, Dir: filepath.Join(req.Path, req.Dir), RunResult: res.RunResult, Cache: res.Cache, SameOutput: req.SameOutput,
 		Snapshot: &runSource{Source: s.Source, Head: s.Head, Branch: s.Branch, SHA256: s.SHA256, Files: s.Files, Bytes: s.Bytes},
 	}
 }
@@ -262,7 +350,7 @@ func serveRun(ctx context.Context, flags parsedFlags, reqID string, streams IO) 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	mux := remote.NewMux(streams.Out)
-	res, err := func() (*sandbox.RunResult, error) {
+	run, err := func() (*commandRun, error) {
 		// Receive reads through the same buffer, so that nothing after the files
 		// gets lost in another one.
 		in := bufio.NewReaderSize(streams.In, worktree.ReceiveBuffer)
@@ -274,24 +362,24 @@ func serveRun(ctx context.Context, flags parsedFlags, reqID string, streams IO) 
 		if err := json.Unmarshal(header, &req); err != nil {
 			return nil, fmt.Errorf("%w: request: %v", session.ErrInvalidOption, err)
 		}
-		policy, upload, release, err := openRun(ctx, flags)
+		place, err := req.open(ctx, flags)
 		if err != nil {
 			return nil, err
 		}
-		defer release()
-		if _, err := worktree.Receive(ctx, in, runTree(upload), flags.Digest); err != nil {
+		defer place.close()
+		if _, err := worktree.Receive(ctx, in, place.tree(), flags.Digest); err != nil {
 			return nil, err
 		}
 		go func() {
 			_, _ = in.ReadByte() // remote.CancelByte or the end of the connection
 			cancel()
 		}()
-		return req.execute(ctx, upload, policy, mux.Stream(remote.StreamStdout), mux.Stream(remote.StreamStderr))
+		return req.execute(ctx, place, mux.Stream(remote.StreamStdout), mux.Stream(remote.StreamStderr))
 	}()
 	// The caller knows everything else about the run.
 	env := jsonEnvelope{OK: err == nil, RequestID: reqID, Command: "run"}
 	if err == nil {
-		env.Run = &commandRun{RunResult: *res}
+		env.Run = run
 	} else {
 		env.Error = &jsonError{Code: errorCode(err), Message: err.Error()}
 	}
