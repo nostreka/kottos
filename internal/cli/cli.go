@@ -20,6 +20,7 @@ import (
 	"github.com/nostreka/kottos/internal/remote"
 	"github.com/nostreka/kottos/internal/sandbox"
 	"github.com/nostreka/kottos/internal/session"
+	"github.com/nostreka/kottos/internal/worktree"
 )
 
 // Version is overridden at build time via ldflags when building releases.
@@ -55,6 +56,7 @@ type jsonEnvelope struct {
 	Image         *session.Image          `json:"image,omitempty"`
 	Images        *[]session.Image        `json:"images,omitempty"`
 	GC            *session.ImageGCResult  `json:"gc,omitempty"`
+	Snapshot      *worktree.Snapshot      `json:"snapshot,omitempty"`
 	Error         *jsonError              `json:"error,omitempty"`
 }
 
@@ -80,10 +82,11 @@ type parsedFlags struct {
 	Help            bool
 	RequireProtocol string
 	Host            string
-	// Files and Port are set only by another kottos.
-	Files bool
-	Port  string
-	Args  []string
+	// Files, Port and Digest are set only by another kottos.
+	Files  bool
+	Port   string
+	Digest string
+	Args   []string
 }
 
 // Run executes the kottos CLI with OS signal handling and returns the process exit code.
@@ -125,7 +128,7 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 		// Installers ask a binary for its own version, whatever the environment.
 		host = os.Getenv(hostEnv)
 	}
-	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image"}, cmd) {
+	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image", "snapshot"}, cmd) {
 		return runOnHost(ctx, host, cmd, flags, reqID, streams)
 	}
 	return runCommand(ctx, cmd, flags, reqID, streams)
@@ -154,8 +157,11 @@ func runCommand(ctx context.Context, cmd string, flags parsedFlags, reqID string
 	case "image":
 		return runImage(ctx, flags, reqID, streams)
 
+	case "snapshot":
+		return runSnapshot(ctx, flags, reqID, streams)
+
 	default:
-		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, version, or help)", cmd))
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, snapshot, version, or help)", cmd))
 	}
 }
 
@@ -482,6 +488,13 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.Port = v
 				i = next
+			case "--digest":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				flags.Digest = v
+				i = next
 			case "--all", "-a":
 				flags.All = true
 			case "--help", "-h":
@@ -666,6 +679,16 @@ func errorCode(err error) string {
 		return "invalid_profile"
 	case errors.Is(err, profile.ErrNotFound):
 		return "profile_not_found"
+	case errors.Is(err, worktree.ErrNotWorktree):
+		return "not_a_worktree"
+	case errors.Is(err, worktree.ErrIncomplete):
+		return "incomplete_worktree"
+	case errors.Is(err, worktree.ErrSecretFiles):
+		return "secret_files"
+	case errors.Is(err, worktree.ErrTooLarge):
+		return "worktree_too_large"
+	case errors.Is(err, worktree.ErrChanged):
+		return "worktree_changed"
 	case errors.Is(err, session.ErrImageNotFound):
 		return "image_not_found"
 	case errors.Is(err, session.ErrInvalidImage):
@@ -752,6 +775,7 @@ Usage:
   kottos image promote <name>@<id> [--if-latest <id>|none] [--state-dir <dir>] [--json]
   kottos image list [<name>] [--state-dir <dir>] [--json]
   kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
+  kottos snapshot [<dir>] --out <dir> [--max-bytes <n>] [--json]
   kottos version [--require-protocol <n>] [--json]
   kottos connect <session-id> --host <destination> [--json]
 
@@ -760,6 +784,11 @@ Another machine:
   KOTTOS_HOST does the same for every command but version. open also forwards
   the endpoint to this machine, and connect restores that tunnel. Files given to
   a command are local, while profiles, --policy and --state-dir are on the host.
+
+Snapshots:
+  snapshot copies the files of the Git worktree around <dir> (default: here) to
+  the new directory --out, with changes that are not committed and new files but
+  without ignored ones. With --host, --out is on the host.
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,

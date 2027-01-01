@@ -77,9 +77,19 @@ There is no server to run and no port to open. See
 [Environments on another machine](docs/profile-contract.md#environments-on-another-machine)
 for what the account there needs.
 
+To work there on exactly the files you have here, copy the Git worktree with
+changes that are not committed yet. `--host` is optional:
+
+```sh
+kottos snapshot --out /tmp/my-copy --host user@build-host
+ssh user@build-host 'cd /tmp/my-copy && go test ./...'
+```
+
+See [Snapshots of a worktree](docs/profile-contract.md#snapshots-of-a-worktree).
+
 ### Options
 
-All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `version`) support:
+All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `snapshot`, `version`) support:
 
 - `--host <destination>`: run the command on that machine over SSH (default: `KOTTOS_HOST`, which `version` ignores)
 - `--request-id <id>`: caller-supplied request identifier (generated automatically when omitted; see [Retries and recovery](docs/profile-contract.md#retries-and-recovery))
