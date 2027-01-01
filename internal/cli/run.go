@@ -263,6 +263,7 @@ func (c hostClient) remoteRun(ctx context.Context) (*commandRun, error) {
 		// files. If it has after all, this finds it instead of starting another.
 		if err == nil && env.Error != nil && env.Error.Code == errorCode(session.ErrRunNotFound) && r.out.Offset == 0 {
 			env, err = begin()
+			lost, wait = time.Now(), time.Second/2
 		}
 		r.reached = true
 	}
