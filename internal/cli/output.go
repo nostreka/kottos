@@ -59,6 +59,18 @@ func writeResult(streams IO, asJSON bool, env jsonEnvelope) int {
 				fmt.Fprintf(streams.Out, "added %s: %s (%d bytes, sha256=%s)\n", a.Kind, a.Path, a.SizeBytes, a.SHA256)
 			}
 		}
+	case "snapshot":
+		s := env.Snapshot
+		fmt.Fprintf(streams.Out, "snapshot:   %s\n", s.Path)
+		if env.Host != "" {
+			fmt.Fprintf(streams.Out, "host:       %s\n", env.Host)
+		}
+		fmt.Fprintf(streams.Out, "source:     %s\n", s.Source)
+		if s.Head != "" {
+			fmt.Fprintf(streams.Out, "head:       %s\n", s.Head)
+		}
+		fmt.Fprintf(streams.Out, "files:      %d (%d bytes)\n", s.Files, s.Bytes)
+		fmt.Fprintf(streams.Out, "sha256:     %s\n", s.SHA256)
 	case "image":
 		printImageResult(streams.Out, env)
 	}

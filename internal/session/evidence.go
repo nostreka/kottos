@@ -1177,7 +1177,7 @@ func (m *Manager) evidenceProfilePath(id string) string {
 }
 
 func (m *Manager) removeEvidence(id string) error {
-	return removeDirForce(m.evidenceDir(id))
+	return RemoveDirForce(m.evidenceDir(id))
 }
 
 func removeFileIfExists(path string) error {
@@ -1188,7 +1188,8 @@ func removeFileIfExists(path string) error {
 	return err
 }
 
-func removeDirForce(dir string) error {
+// RemoveDirForce removes a directory even when parts of it are read-only.
+func RemoveDirForce(dir string) error {
 	err := os.RemoveAll(dir)
 	if err == nil {
 		return nil

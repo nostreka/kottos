@@ -1007,7 +1007,7 @@ func (m *Manager) discardStart(id string) error {
 // removeVolume deletes the volume of a session. The path comes from this state
 // directory and never from the record, which may have been copied from another.
 func (m *Manager) removeVolume(id string) {
-	_ = removeDirForce(m.volumePath(id))
+	_ = RemoveDirForce(m.volumePath(id))
 }
 
 func (m *Manager) logPath(id string) string {

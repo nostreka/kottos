@@ -22,6 +22,7 @@ import (
 	"github.com/nostreka/kottos/internal/remote"
 	"github.com/nostreka/kottos/internal/sandbox"
 	"github.com/nostreka/kottos/internal/session"
+	"github.com/nostreka/kottos/internal/worktree"
 )
 
 // hostEnv names the host when --host is not given.
@@ -67,10 +68,12 @@ type hostClient struct {
 	flags   parsedFlags
 	reqID   string
 	streams IO
+	// items are sent besides the files that the arguments name.
+	items []remote.Item
 }
 
 func runOnHost(ctx context.Context, host, cmd string, flags parsedFlags, reqID string, streams IO) int {
-	c := hostClient{host, cmd, flags, reqID, streams}
+	c := hostClient{host: host, cmd: cmd, flags: flags, reqID: reqID, streams: streams}
 	var env jsonEnvelope
 	var err error
 	if err = remote.ValidateHost(host); err == nil {
@@ -79,6 +82,8 @@ func runOnHost(ctx context.Context, host, cmd string, flags parsedFlags, reqID s
 			env, err = c.open(ctx)
 		case cmd == "connect":
 			env, err = c.connect(ctx)
+		case cmd == "snapshot":
+			env, err = c.snapshot(ctx)
 		case isExport(cmd, flags):
 			env, err = c.export(ctx)
 		default:
@@ -120,6 +125,7 @@ func (c hostClient) call(ctx context.Context, cmd string, flags parsedFlags, rec
 	if err != nil {
 		return env, err
 	}
+	items = append(items, c.items...)
 	call := remote.Call{Host: c.host, Args: hostArgs(cmd, flags, c.reqID, len(items) > 0)}
 	if len(items) > 0 {
 		call.Send = func(w io.Writer) error {
@@ -185,6 +191,8 @@ func complete(cmd string, env jsonEnvelope) bool {
 		return env.Sessions != nil
 	case "version":
 		return env.Build != nil
+	case "snapshot":
+		return env.Snapshot != nil
 	case "evidence":
 		return env.Evidence != nil || env.Logs != nil || env.Export != nil || env.Artifacts != nil
 	}
@@ -197,6 +205,8 @@ func invalidFile(cmd string) error {
 		return session.ErrInvalidOverlay
 	case "image":
 		return session.ErrInvalidImage
+	case "snapshot":
+		return worktree.ErrChanged
 	}
 	return session.ErrInvalidArtifact
 }
@@ -272,6 +282,7 @@ func hostArgs(cmd string, flags parsedFlags, reqID string, files bool) []string 
 	add("--max-bytes", flags.MaxBytes)
 	add("--if-latest", flags.IfLatest)
 	add("--port", flags.Port)
+	add("--digest", flags.Digest)
 	return append(append(args, "--"), flags.Args...)
 }
 
@@ -448,6 +459,14 @@ func serveHost(ctx context.Context, flags parsedFlags, reqID string, streams IO)
 			return fail(err)
 		}
 		return 0
+	}
+
+	if cmd == "snapshot" {
+		path, err := worktree.Receive(ctx, streams.In, flags.Out, flags.Digest)
+		if err != nil {
+			return fail(err)
+		}
+		return writeResult(streams, true, jsonEnvelope{OK: true, RequestID: reqID, Command: cmd, Snapshot: &worktree.Snapshot{Path: path}})
 	}
 
 	paths := localPaths(cmd, &flags)

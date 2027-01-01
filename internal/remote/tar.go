@@ -22,6 +22,9 @@ type Item struct {
 	Path string
 	// SkipSpecial leaves out sockets, pipes and devices instead of failing.
 	SkipSpecial bool
+	// Files limits a directory to these relative paths. They must be sorted and
+	// include the directories above each file.
+	Files []string
 }
 
 // archiveEnd follows a complete archive. A tar stream that is cut between two
@@ -36,6 +39,12 @@ func Pack(ctx context.Context, w io.Writer, items []Item) error {
 		root, err := filepath.EvalSymlinks(item.Path)
 		if err != nil {
 			return err
+		}
+		if item.Files != nil {
+			if err := packFiles(ctx, tw, item, root); err != nil {
+				return err
+			}
+			continue
 		}
 		err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -63,6 +72,23 @@ func Pack(ctx context.Context, w io.Writer, items []Item) error {
 	}
 	_, err := io.WriteString(w, archiveEnd)
 	return err
+}
+
+func packFiles(ctx context.Context, tw *tar.Writer, item Item, root string) error {
+	for _, name := range item.Files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		path := filepath.Join(root, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if err := packEntry(tw, filepath.Join(item.Name, name), path, fs.FileInfoToDirEntry(info), item.SkipSpecial); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func packEntry(tw *tar.Writer, name, path string, d fs.DirEntry, skipSpecial bool) error {

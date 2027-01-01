@@ -111,7 +111,7 @@ func (m *Manager) AddImage(ctx context.Context, src string) (img *Image, reused 
 	stored := false
 	defer func() {
 		if !stored {
-			_ = removeDirForce(path)
+			_ = RemoveDirForce(path)
 		}
 	}()
 
@@ -170,7 +170,7 @@ func (m *Manager) newLockedDir(ctx context.Context, parent, prefix string) (stri
 			return err
 		}
 		if lock == nil {
-			lock, err = lockDir(path)
+			lock, err = LockDir(path)
 		}
 		return err
 	})
@@ -369,7 +369,7 @@ func (m *Manager) removeUnusedDirs(ctx context.Context, parent, prefix string, l
 			if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) || locks[dir] != nil || slices.Contains(used, dir) {
 				continue
 			}
-			lock, err := lockDir(dir)
+			lock, err := LockDir(dir)
 			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, os.ErrNotExist) {
 				continue
 			}
@@ -389,7 +389,7 @@ func (m *Manager) removeUnusedDirs(ctx context.Context, parent, prefix string, l
 			return removed, err
 		}
 		releaseBlocks(dir)
-		if err := removeDirForce(dir); err != nil {
+		if err := RemoveDirForce(dir); err != nil {
 			return removed, err
 		}
 		removed = append(removed, dir)
@@ -577,9 +577,9 @@ func allocatedBytes(root string) (int64, error) {
 	return total, err
 }
 
-// lockDir takes an exclusive lock on a directory. It fails with EWOULDBLOCK
+// LockDir takes an exclusive lock on a directory. It fails with EWOULDBLOCK
 // when another process holds it. Closing the file or exiting releases it.
-func lockDir(path string) (*os.File, error) {
+func LockDir(path string) (*os.File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err

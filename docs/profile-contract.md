@@ -196,6 +196,27 @@ Files given to a command are on your machine: `--overlay`, the directory of `ima
 
 The JSON is the same as for a local command, with `"host"` added to the envelope and to each session. A running session also has `"tunnel"`, which is `up` while its `ssh` process runs on this machine and `down` otherwise. Paths and process IDs in a session are those of the host. If `open` started a session but lost the connection before the tunnel was ready, the error envelope has the `"session"` too.
 
+## Snapshots of a worktree
+
+`kottos snapshot [<dir>] --out <dir>` copies the whole Git worktree around `<dir>` (default: the current directory) to a new directory. With `--host` the copy is on that machine, and a relative `--out` starts at the home directory there. It needs `git` on your machine only.
+
+- The copy has every file that Git tracks or would offer to add, exactly as it is on disk: changed, new and binary files, permissions and symbolic links. Deleted files are missing, and so are ignored files, such as installed dependencies, and empty directories. Submodules and other repositories inside the worktree are copied the same way.
+- Its `.git` has the current commit, the branch name and the index, so `git status` and `git diff` show the same changes, also on top of commits that you have not pushed. It has no history, other branches, remotes, hooks or settings.
+- Nothing is written to your worktree. `--out` must not exist and appears only when the copy is complete and its digest matches. An interrupted copy is removed. If its process was killed, the next copy to the same `--out` removes what is left. Until then it is in `.<name>.kottos-partial` beside `--out`. Anything else with that name is refused and stays.
+- Kottos does not track finished copies. Remove a copy yourself when you no longer need it. Only your account can read it.
+
+Kottos refuses to copy, and names the files, in these cases:
+
+| Code | Reason |
+|---|---|
+| `not_a_worktree` | `<dir>` is not in a Git worktree. |
+| `incomplete_worktree` | There are unresolved conflicts, submodules that are not checked out or Git LFS files that are not downloaded. |
+| `secret_files` | A new file has a name that usually means credentials, such as `.env`, `*.pem`, `*.key` or `.npmrc`. Ignore it to leave it out, or `git add` it to include it. Only names are checked, and tracked files are always copied. |
+| `worktree_too_large` | The files together with the packed Git objects take more than 1 GiB, or than `--max-bytes`. The objects hold every file of the current commit and the index, also those that are deleted or left out by a sparse checkout. Repositories inside the worktree count too. |
+| `worktree_changed` | Files changed while they were copied. Try again. |
+
+The result has `"snapshot"` with `path`, `source`, `head`, `branch`, `sha256`, `files` and `bytes`, which count the files without `.git`. `sha256` identifies the names, permissions and content of the files without `.git`, so the same files always have the same one.
+
 ## Evidence and retention
 
 Each running session collects execution evidence without leaking secrets:
@@ -208,7 +229,7 @@ Each running session collects execution evidence without leaking secrets:
 
 ## CLI Output Contract
 
-All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
+All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `snapshot`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
 
 Success envelope for single-session commands (`open`, `close`):
 
@@ -238,7 +259,7 @@ Success envelope for `status --json` (always includes `"sessions"`, returning `[
 }
 ```
 
-`image add` and `image promote` return `"image"`, `image list` returns `"images"`, and `image gc` returns `"gc"` with `removed`, `kept`, `leftovers`, `store_bytes`, `over_budget`, `freed_bytes`, `free_bytes_before` and `free_bytes_after`.
+`image add` and `image promote` return `"image"`, `image list` returns `"images"`, and `image gc` returns `"gc"` with `removed`, `kept`, `leftovers`, `store_bytes`, `over_budget`, `freed_bytes`, `free_bytes_before` and `free_bytes_after`. `snapshot` returns `"snapshot"`.
 
 Error envelope (with non-zero exit status):
 
@@ -254,6 +275,6 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`. With `--host` also `connection_failed`, `remote_unavailable`, `port_unavailable` and `forwarding_refused`.
+Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `not_a_worktree`, `incomplete_worktree`, `secret_files`, `worktree_too_large`, `worktree_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`. With `--host` also `connection_failed`, `remote_unavailable`, `port_unavailable` and `forwarding_refused`.
 
 `kottos version [--require-protocol <n>] [--json]` reports build and source identity (`version`, `commit`, `build_date`, `source_repo`, `protocol_version`, `profile_version`, `go_version`, `os`, `arch`). When `--require-protocol` does not match the binary's `protocol_version`, it exits non-zero with `incompatible_protocol`.

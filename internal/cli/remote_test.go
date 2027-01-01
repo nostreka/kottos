@@ -758,6 +758,67 @@ func TestHostCanceledAndInterrupted(t *testing.T) {
 	h.expectNothingLeft()
 }
 
+func TestHostSnapshot(t *testing.T) {
+	h := newTestHost(t)
+	h.write("project/file", 0o644, "committed")
+	project := h.path("project")
+	for _, args := range [][]string{
+		{"init", "-q"}, {"add", "."},
+		{"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "first"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", project}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	h.write("project/file", 0o644, "changed")
+	h.write("project/new", 0o755, "new")
+	onHost := t.TempDir()
+	out := filepath.Join(onHost, "a", "it's a copy")
+
+	s := h.mustRun("snapshot", project, "--out", out).Snapshot
+	if s.Path != out || s.Source != project || s.Files != 2 || s.Head == "" {
+		t.Errorf("unexpected snapshot %+v", s)
+	}
+	status, err := exec.Command("git", "-C", out, "status", "--porcelain").Output()
+	if want := " M file\n?? new\n"; err != nil || string(status) != want {
+		t.Errorf("status of the copy: %q, want %q (%v)", status, want, err)
+	}
+	h.mustFail("invalid_arguments", "snapshot", project, "--out", out)
+	h.mustFail("invalid_arguments", "snapshot", project)
+	h.mustFail("not_a_worktree", "snapshot", h.path("local-bin"), "--out", filepath.Join(onHost, "b"))
+
+	// A transfer that is cut or canceled leaves nothing on the host.
+	if err := os.Truncate(h.write("project/big", 0o644, ""), 900<<20); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(onHost, "cut", "copy")
+	for want, interrupt := range map[string]func(*os.Process){
+		"connection_failed": func(*os.Process) { h.killSSH(" snapshot ") },
+		"canceled":          func(p *os.Process) { _ = p.Signal(os.Interrupt) },
+	} {
+		client := h.command("snapshot", project, "--out", target)
+		var answer strings.Builder
+		client.Stdout = &answer
+		if err := client.Start(); err != nil {
+			t.Fatal(err)
+		}
+		h.waitUntil("the transfer to start", func() bool {
+			found, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".*", "tree", "big"))
+			return len(found) == 1
+		})
+		interrupt(client.Process)
+		_ = client.Wait()
+		if got := h.decode([]byte(answer.String()), "snapshot"); got.OK || got.Error.Code != want {
+			t.Errorf("expected %s, got %s", want, answer.String())
+		}
+		h.waitUntil("the host to clean up", func() bool {
+			left, err := os.ReadDir(filepath.Dir(target))
+			return err == nil && len(left) == 0
+		})
+	}
+	h.expectNothingLeft()
+}
+
 func TestHostErrors(t *testing.T) {
 	h := newTestHost(t)
 	broken := h.mustRun("image", "add", h.image("broken", "exit 3")).Image
