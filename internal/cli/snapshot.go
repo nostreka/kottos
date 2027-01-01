@@ -17,15 +17,22 @@ func takeSnapshot(ctx context.Context, flags parsedFlags) (*worktree.Snapshot, e
 	if len(flags.Args) == 1 {
 		dir = flags.Args[0]
 	}
-	maxBytes := int64(worktree.DefaultMaxBytes)
-	if flags.MaxBytes != "" {
-		n, err := strconv.ParseInt(flags.MaxBytes, 10, 64)
-		if err != nil || n <= 0 {
-			return nil, fmt.Errorf("%w: invalid --max-bytes %q: expected positive integer", session.ErrInvalidOption, flags.MaxBytes)
-		}
-		maxBytes = n
+	maxBytes, err := parseMaxBytes(flags)
+	if err != nil {
+		return nil, err
 	}
 	return worktree.Take(ctx, dir, maxBytes)
+}
+
+func parseMaxBytes(flags parsedFlags) (int64, error) {
+	if flags.MaxBytes == "" {
+		return worktree.DefaultMaxBytes, nil
+	}
+	n, err := strconv.ParseInt(flags.MaxBytes, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%w: invalid --max-bytes %q: expected positive integer", session.ErrInvalidOption, flags.MaxBytes)
+	}
+	return n, nil
 }
 
 func runSnapshot(ctx context.Context, flags parsedFlags, reqID string, streams IO) int {

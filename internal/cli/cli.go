@@ -57,6 +57,7 @@ type jsonEnvelope struct {
 	Images        *[]session.Image        `json:"images,omitempty"`
 	GC            *session.ImageGCResult  `json:"gc,omitempty"`
 	Snapshot      *worktree.Snapshot      `json:"snapshot,omitempty"`
+	Run           *commandRun             `json:"run,omitempty"`
 	Error         *jsonError              `json:"error,omitempty"`
 }
 
@@ -82,6 +83,8 @@ type parsedFlags struct {
 	Help            bool
 	RequireProtocol string
 	Host            string
+	Env             []string
+	SameOutput      []string
 	// Files, Port and Digest are set only by another kottos.
 	Files  bool
 	Port   string
@@ -128,7 +131,7 @@ func RunContext(ctx context.Context, args []string, streams IO) int {
 		// Installers ask a binary for its own version, whatever the environment.
 		host = os.Getenv(hostEnv)
 	}
-	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image", "snapshot"}, cmd) {
+	if host != "" && slices.Contains([]string{"version", "open", "connect", "status", "close", "evidence", "image", "snapshot", "run"}, cmd) {
 		return runOnHost(ctx, host, cmd, flags, reqID, streams)
 	}
 	return runCommand(ctx, cmd, flags, reqID, streams)
@@ -160,8 +163,11 @@ func runCommand(ctx context.Context, cmd string, flags parsedFlags, reqID string
 	case "snapshot":
 		return runSnapshot(ctx, flags, reqID, streams)
 
+	case "run":
+		return runHere(ctx, flags, reqID, streams)
+
 	default:
-		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, snapshot, version, or help)", cmd))
+		return writeError(streams, flags.JSON, cmd, reqID, "unknown_command", fmt.Errorf("unknown command %q (expected open, connect, status, close, evidence, image, snapshot, run, version, or help)", cmd))
 	}
 }
 
@@ -618,6 +624,17 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 				}
 				flags.IfLatest = v
 				i = next
+			case "--env", "--same-output":
+				v, next, err := takeFlagValue(name, value, hasEq, args, i)
+				if err != nil {
+					return cmd, flags, err
+				}
+				if name == "--env" {
+					flags.Env = append(flags.Env, v)
+				} else {
+					flags.SameOutput = append(flags.SameOutput, v)
+				}
+				i = next
 			default:
 				return cmd, flags, fmt.Errorf("unknown flag %q", name)
 			}
@@ -626,6 +643,10 @@ func parseArgs(args []string) (string, parsedFlags, error) {
 
 		if cmd == "" {
 			cmd = arg
+		} else if cmd == "run" {
+			// The rest belongs to the command that run starts.
+			positional = args[i:]
+			break
 		} else {
 			positional = append(positional, arg)
 		}
@@ -715,6 +736,10 @@ func errorCode(err error) string {
 		return "invalid_overlay"
 	case errors.Is(err, sandbox.ErrDenied):
 		return "permission_denied"
+	case errors.Is(err, sandbox.ErrToolMismatch):
+		return "tool_mismatch"
+	case errors.Is(err, sandbox.ErrRunFailed):
+		return "run_failed"
 	case errors.Is(err, sandbox.ErrInvalidPolicy):
 		return "invalid_policy"
 	case errors.Is(err, sandbox.ErrUnavailable):
@@ -776,6 +801,7 @@ Usage:
   kottos image list [<name>] [--state-dir <dir>] [--json]
   kottos image gc [--max-bytes <n>] [--state-dir <dir>] [--json]
   kottos snapshot [<dir>] --out <dir> [--max-bytes <n>] [--json]
+  kottos run [--env <name>[=<value>]]... [--same-output <command>]... [--max-bytes <n>] [--policy <file>] [--json] [--] <command> [<argument>...]
   kottos version [--require-protocol <n>] [--json]
   kottos connect <session-id> --host <destination> [--json]
 
@@ -789,6 +815,13 @@ Snapshots:
   snapshot copies the files of the Git worktree around <dir> (default: here) to
   the new directory --out, with changes that are not committed and new files but
   without ignored ones. With --host, --out is on the host.
+
+Commands:
+  run executes a trusted command, such as a test suite, on a snapshot of the Git
+  worktree around the current directory and removes the snapshot afterwards. The
+  output and the exit status are those of the command, or 125 when Kottos fails.
+  Ignored files such as node_modules are missing, so install them in the command:
+  kottos run --host build-host -- sh -c 'pnpm install && pnpm test'
 
 Profile targets:
   A path to a profile JSON file, a directory containing kottos.profile.json,

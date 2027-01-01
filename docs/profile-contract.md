@@ -217,6 +217,40 @@ Kottos refuses to copy, and names the files, in these cases:
 
 The result has `"snapshot"` with `path`, `source`, `head`, `branch`, `sha256`, `files` and `bytes`, which count the files without `.git`. `sha256` identifies the names, permissions and content of the files without `.git`, so the same files always have the same one.
 
+## Commands on a snapshot
+
+`kottos run [<options>] [--] <command> [<argument>...]` takes a [snapshot](#snapshots-of-a-worktree) of the worktree around the current directory, runs a trusted command on it and removes the snapshot with everything that the command wrote. With `--host` this happens on that machine. Options come before the command.
+
+```sh
+kottos run --host build-host --env CI=1 go test -race ./...
+```
+
+- **Output**: stdout and stderr arrive separately while the command runs, and the exit status is that of the command: 127 when it was not found, 128 plus the signal when a signal ended it. When Kottos itself fails, the status is 125. Nothing is stored or redacted. stdin is empty.
+- **Files**: The command sees the copy at the path that the files have on your machine and starts in the same directory, so paths in messages are right on both. Your worktree never changes. Ignored files are missing, so install dependencies in the same command: `sh -c 'pnpm install && pnpm test'`.
+- **Variables**: The command gets `PATH` of the machine it runs on, `HOME`, `TMPDIR`, `LANG`, `USER` and `LOGNAME`. Add others with `--env <name>`, which takes the value from your environment, or `--env <name>=<value>`. Values do not show in process listings on the host.
+- **Tools**: They are those of the machine. To require the same version as on yours, name a command that prints it, such as `--same-output "go env GOVERSION"`. It runs on both sides first, and if the output differs, `run` fails with `tool_mismatch`. The option can be repeated. Its words are split at spaces, without a shell.
+- **End**: All processes of the command end with it, including those in the background. Ctrl-C, a lost connection or the end of `kottos` stops them with `SIGTERM` and up to 3 seconds to finish. The result of a run whose connection was lost is gone.
+
+With `--json`, stdout has only the envelope and both outputs of the command go to stderr. `"ok"` is `true` whenever the command ran to its end, also with a non-zero `exit_code`:
+
+```json
+"run": {
+  "command": ["go", "test", "./..."],
+  "dir": "/home/me/project",
+  "exit_code": 0,
+  "duration_ms": 61220,
+  "cpu_ms": 237067,
+  "memory_peak_bytes": 2580676608,
+  "snapshot": { "source": "/home/me/project", "head": "...", "sha256": "...", "files": 759, "bytes": 7187324 }
+}
+```
+
+`cpu_ms` and `memory_peak_bytes` cover all processes of the command together, the latter including the page cache of its files. `duration_ms` leaves out the copy.
+
+The command needs no profile and no policy, because whoever can start it can sign in there anyway. It still gets a sandbox, which keeps accidents away from the account: an empty home directory, its own `/tmp` and no access to `/run`, other processes, `sudo`, container engines or files outside the copy. `/usr`, `/etc`, `/opt`, `/nix` and the `tool_dirs` of the [policy](#policy) are readable. The network is that of the machine. Programs that create user namespaces themselves, such as bubblewrap or the sandbox of a browser, may not work inside.
+
+The machine needs bubblewrap, cgroup v2 and a systemd user session, which an SSH login starts. Each run has a systemd scope of its own. `resources` in the policy does not apply to it. To limit an account as a whole, set `MemoryMax` or `CPUQuota` on its `user-<uid>.slice`.
+
 ## Evidence and retention
 
 Each running session collects execution evidence without leaking secrets:
@@ -229,7 +263,7 @@ Each running session collects execution evidence without leaking secrets:
 
 ## CLI Output Contract
 
-All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `snapshot`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
+All commands (`open`, `connect`, `status`, `close`, `evidence`, `image`, `snapshot`, `run`, `version`) accept `--request-id <id>` (auto-generated when omitted) and `--json` for structured output.
 
 Success envelope for single-session commands (`open`, `close`):
 
@@ -259,7 +293,7 @@ Success envelope for `status --json` (always includes `"sessions"`, returning `[
 }
 ```
 
-`image add` and `image promote` return `"image"`, `image list` returns `"images"`, and `image gc` returns `"gc"` with `removed`, `kept`, `leftovers`, `store_bytes`, `over_budget`, `freed_bytes`, `free_bytes_before` and `free_bytes_after`. `snapshot` returns `"snapshot"`.
+`image add` and `image promote` return `"image"`, `image list` returns `"images"`, and `image gc` returns `"gc"` with `removed`, `kept`, `leftovers`, `store_bytes`, `over_budget`, `freed_bytes`, `free_bytes_before` and `free_bytes_after`. `snapshot` returns `"snapshot"` and `run` returns `"run"`.
 
 Error envelope (with non-zero exit status):
 
@@ -275,6 +309,6 @@ Error envelope (with non-zero exit status):
 }
 ```
 
-Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `not_a_worktree`, `incomplete_worktree`, `secret_files`, `worktree_too_large`, `worktree_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `state_error`, `canceled`, `timeout` and `internal_error`. With `--host` also `connection_failed`, `remote_unavailable`, `port_unavailable` and `forwarding_refused`.
+Error codes: `invalid_arguments`, `unknown_command`, `incompatible_protocol`, `profile_not_found`, `invalid_profile`, `unsupported_profile_version`, `invalid_policy`, `permission_denied`, `sandbox_unavailable`, `invalid_overlay`, `request_id_conflict`, `busy`, `session_starting`, `session_not_found`, `image_not_found`, `invalid_image`, `channel_changed`, `not_a_worktree`, `incomplete_worktree`, `secret_files`, `worktree_too_large`, `worktree_changed`, `evidence_expired`, `invalid_artifact`, `redaction_unavailable`, `start_failed`, `tool_mismatch`, `run_failed`, `state_error`, `canceled`, `timeout` and `internal_error`. With `--host` also `connection_failed`, `remote_unavailable`, `port_unavailable` and `forwarding_refused`.
 
 `kottos version [--require-protocol <n>] [--json]` reports build and source identity (`version`, `commit`, `build_date`, `source_repo`, `protocol_version`, `profile_version`, `go_version`, `os`, `arch`). When `--require-protocol` does not match the binary's `protocol_version`, it exits non-zero with `incompatible_protocol`.
