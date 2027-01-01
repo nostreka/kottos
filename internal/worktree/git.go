@@ -101,91 +101,205 @@ func toplevel(ctx context.Context, dir string) (string, error) {
 	return root, nil
 }
 
+// errLimit stops a pack that exceeds its limit.
+var errLimit = errors.New("limit exceeded")
+
+// limitWriter fails before it passes on more than left bytes.
+type limitWriter struct {
+	w        io.Writer
+	left     int64
+	exceeded bool
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.left {
+		l.exceeded = true
+		return 0, errLimit
+	}
+	l.left -= int64(len(p))
+	return l.w.Write(p)
+}
+
+// intendedToAdd finds the files of `git add -N`. In the index they look like
+// empty files, and only a comparison with the commit tells them apart.
+func (g git) intendedToAdd(ctx context.Context, tree string) (map[string]bool, error) {
+	changes := func(option string) (map[string]string, error) {
+		out, err := g.run(ctx, nil, "diff-index", "--cached", "--no-renames", "--name-status", "-z", option, tree, "--")
+		if err != nil {
+			return nil, err
+		}
+		found := map[string]string{}
+		for pair := range slices.Chunk(split(out), 2) {
+			found[pair[len(pair)-1]] = pair[0]
+		}
+		return found, nil
+	}
+	visible, err := changes("--ita-visible-in-index")
+	if err != nil {
+		return nil, err
+	}
+	invisible, err := changes("--ita-invisible-in-index")
+	if err != nil {
+		return nil, err
+	}
+	intended := map[string]bool{}
+	for _, names := range []map[string]string{visible, invisible} {
+		for name := range names {
+			if visible[name] != invisible[name] {
+				intended[name] = true
+			}
+		}
+	}
+	return intended, nil
+}
+
+// addIntended repeats `git add -N` for entries of the source. Git wants files
+// for it, so the worktree of the copy, which is not sent, gets empty ones.
+func (g git) addIntended(ctx context.Context, intended []entry) error {
+	var names bytes.Buffer
+	for _, e := range intended {
+		path := filepath.Join(g.dir, e.name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		var err error
+		switch e.mode {
+		case "120000":
+			err = os.Symlink("target", path)
+		case "100755":
+			err = os.WriteFile(path, nil, 0o700)
+		default:
+			err = os.WriteFile(path, nil, 0o600)
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&names, "%s\x00", e.name)
+	}
+	_, err := g.run(ctx, names.Bytes(), "--literal-pathspecs", "add", "--intent-to-add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul")
+	return err
+}
+
 // copyCommit creates a repository in target that has only the current commit,
 // without its history, and the index. It has no remotes, hooks or settings of
-// the source, which can hold credentials.
-func (g git) copyCommit(ctx context.Context, target string, index []entry) (head, branch string, err error) {
+// the source, which can hold credentials. Its objects take at most maxBytes, and
+// packed says how much they take.
+func (g git) copyCommit(ctx context.Context, target string, index []entry, maxBytes int64) (head, branch string, packed int64, err error) {
 	format, err := g.run(ctx, nil, "rev-parse", "--show-object-format")
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	var exit *exec.ExitError
 	if out, err := g.run(ctx, nil, "symbolic-ref", "--quiet", "HEAD"); err == nil {
 		branch = strings.TrimSpace(string(out))
 	} else if !errors.As(err, &exit) { // HEAD is detached.
-		return "", "", err
+		return "", "", 0, err
 	}
 	if out, err := g.run(ctx, nil, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err == nil {
 		head = strings.TrimSpace(string(out))
 	} else if !errors.As(err, &exit) { // There is no commit yet.
-		return "", "", err
+		return "", "", 0, err
 	}
 
 	gitDir := filepath.Join(target, ".git")
 	copied := git{dir: target, env: []string{"GIT_DIR=" + gitDir, "GIT_WORK_TREE=" + target}}
 	if _, err := (git{dir: target}).run(ctx, nil, "init", "--quiet", "--template=", "--object-format="+strings.TrimSpace(string(format))); err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	// The index refers to it for files that are only meant to be added, and the
 	// source does not have to contain it.
 	empty, err := copied.run(ctx, nil, "hash-object", "-w", "--stdin")
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 
 	var objects bytes.Buffer
 	if head != "" {
 		out, err := g.run(ctx, nil, "rev-list", "--objects", "--no-walk", head)
 		if err != nil {
-			return "", "", err
+			return "", "", 0, err
 		}
 		objects.Write(out)
 	}
+	emptyObject := strings.TrimSpace(string(empty))
+	var intended map[string]bool
+	if slices.ContainsFunc(index, func(e entry) bool { return e.object == emptyObject }) {
+		tree := head
+		if tree == "" {
+			out, err := copied.run(ctx, nil, "hash-object", "-t", "tree", "--stdin")
+			if err != nil {
+				return "", "", 0, err
+			}
+			tree = strings.TrimSpace(string(out))
+		}
+		if intended, err = g.intendedToAdd(ctx, tree); err != nil {
+			return "", "", 0, err
+		}
+	}
 	var entries, skipped bytes.Buffer
+	var placeholders []entry
 	for _, e := range index {
-		fmt.Fprintf(&entries, "%s %s %s\t%s\x00", e.mode, e.object, e.stage, e.name)
 		if e.skipped {
 			fmt.Fprintf(&skipped, "%s\x00", e.name)
 		}
-		if e.mode != gitlinkMode && e.object != strings.TrimSpace(string(empty)) {
+		if e.object == emptyObject && intended[e.name] {
+			placeholders = append(placeholders, e)
+			continue
+		}
+		fmt.Fprintf(&entries, "%s %s %s\t%s\x00", e.mode, e.object, e.stage, e.name)
+		if e.mode != gitlinkMode && e.object != emptyObject {
 			fmt.Fprintln(&objects, e.object)
 		}
 	}
 	// Without --stdout Git would write to the object directory of the source.
 	pack, err := os.Create(filepath.Join(gitDir, "objects", "pack", "pack-snapshot.pack"))
 	if err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
-	err = g.write(ctx, pack, objects.Bytes(), "pack-objects", "--quiet", "--stdout", "--window=0", "--delta-base-offset")
+	limited := &limitWriter{w: pack, left: maxBytes}
+	err = g.write(ctx, limited, objects.Bytes(), "pack-objects", "--quiet", "--stdout", "--window=0", "--delta-base-offset")
+	if limited.exceeded {
+		err = errLimit // Git itself only notices a closed pipe.
+	}
 	if err = errors.Join(err, pack.Close()); err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 	if _, err := copied.run(ctx, nil, "index-pack", pack.Name()); err != nil {
-		return "", "", err
+		return "", "", 0, err
 	}
 
 	if head != "" {
 		if err := os.WriteFile(filepath.Join(gitDir, "shallow"), []byte(head+"\n"), 0o644); err != nil {
-			return "", "", err
+			return "", "", 0, err
 		}
 	}
 	if branch != "" {
 		if _, err := copied.run(ctx, nil, "symbolic-ref", "HEAD", branch); err != nil {
-			return "", "", err
+			return "", "", 0, err
 		}
 	}
 	if head != "" {
-		if _, err := copied.run(ctx, nil, "update-ref", "HEAD", head); err != nil {
-			return "", "", err
+		args := []string{"update-ref", "HEAD", head}
+		if branch == "" {
+			// Otherwise Git would create the default branch.
+			args = []string{"update-ref", "--no-deref", "HEAD", head}
+		}
+		if _, err := copied.run(ctx, nil, args...); err != nil {
+			return "", "", 0, err
 		}
 	}
 	if _, err := copied.run(ctx, entries.Bytes(), "update-index", "-z", "--index-info"); err != nil {
-		return "", "", err
+		return "", "", 0, err
+	}
+	if len(placeholders) > 0 {
+		if err := copied.addIntended(ctx, placeholders); err != nil {
+			return "", "", 0, err
+		}
 	}
 	if skipped.Len() > 0 {
 		if _, err := copied.run(ctx, skipped.Bytes(), "update-index", "-z", "--skip-worktree", "--stdin"); err != nil {
-			return "", "", err
+			return "", "", 0, err
 		}
 	}
-	return head, strings.TrimPrefix(branch, "refs/heads/"), nil
+	return head, strings.TrimPrefix(branch, "refs/heads/"), maxBytes - limited.left, nil
 }

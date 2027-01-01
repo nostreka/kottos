@@ -202,7 +202,7 @@ The JSON is the same as for a local command, with `"host"` added to the envelope
 
 - The copy has every file that Git tracks or would offer to add, exactly as it is on disk: changed, new and binary files, permissions and symbolic links. Deleted files are missing, and so are ignored files, such as installed dependencies, and empty directories. Submodules and other repositories inside the worktree are copied the same way.
 - Its `.git` has the current commit, the branch name and the index, so `git status` and `git diff` show the same changes, also on top of commits that you have not pushed. It has no history, other branches, remotes, hooks or settings.
-- Nothing is written to your worktree. `--out` must not exist and appears only when the copy is complete and its digest matches. An interrupted copy is removed. If its process was killed, the next copy to the same `--out` removes what is left.
+- Nothing is written to your worktree. `--out` must not exist and appears only when the copy is complete and its digest matches. An interrupted copy is removed. If its process was killed, the next copy to the same `--out` removes what is left. Until then it is in `.<name>.kottos-partial` beside `--out`. Anything else with that name is refused and stays.
 - Kottos does not track finished copies. Remove a copy yourself when you no longer need it. Only your account can read it.
 
 Kottos refuses to copy, and names the files, in these cases:
@@ -212,10 +212,10 @@ Kottos refuses to copy, and names the files, in these cases:
 | `not_a_worktree` | `<dir>` is not in a Git worktree. |
 | `incomplete_worktree` | There are unresolved conflicts, submodules that are not checked out or Git LFS files that are not downloaded. |
 | `secret_files` | A new file has a name that usually means credentials, such as `.env`, `*.pem`, `*.key` or `.npmrc`. Ignore it to leave it out, or `git add` it to include it. Only names are checked, and tracked files are always copied. |
-| `worktree_too_large` | The files take more than 1 GiB, or than `--max-bytes`. |
+| `worktree_too_large` | The files together with the packed Git objects take more than 1 GiB, or than `--max-bytes`. The objects hold every file of the current commit and the index, also those that are deleted or left out by a sparse checkout. Repositories inside the worktree count too. |
 | `worktree_changed` | Files changed while they were copied. Try again. |
 
-The result has `"snapshot"` with `path`, `source`, `head`, `branch`, `sha256`, `files` and `bytes`. `sha256` identifies the names, permissions and content of the files without `.git`, so the same files always have the same one.
+The result has `"snapshot"` with `path`, `source`, `head`, `branch`, `sha256`, `files` and `bytes`, which count the files without `.git`. `sha256` identifies the names, permissions and content of the files without `.git`, so the same files always have the same one.
 
 ## Evidence and retention
 

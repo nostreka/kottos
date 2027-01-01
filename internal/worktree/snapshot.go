@@ -50,9 +50,12 @@ type Snapshot struct {
 	Files  int    `json:"files"`
 	Bytes  int64  `json:"bytes"`
 
+	// names is never nil, because remote.Pack would then send everything.
 	names []string
 	git   []remote.Item
-	tmp   string
+	// packed counts the bytes of the Git objects in git.
+	packed int64
+	tmp    string
 }
 
 // Take lists and hashes the files of the worktree that contains dir: what Git
@@ -66,7 +69,7 @@ func Take(ctx context.Context, dir string, maxBytes int64) (_ *Snapshot, err err
 	if err := sandbox.CheckShared(root); err != nil {
 		return nil, err
 	}
-	s := &Snapshot{Source: root}
+	s := &Snapshot{Source: root, names: []string{}}
 	if s.tmp, err = os.MkdirTemp("", "kottos-snapshot-"); err != nil {
 		return nil, err
 	}
@@ -75,11 +78,11 @@ func Take(ctx context.Context, dir string, maxBytes int64) (_ *Snapshot, err err
 			s.Close()
 		}
 	}()
-	c := collector{root: root, names: map[string]fs.FileInfo{}}
+	c := collector{root: root, names: map[string]fs.FileInfo{}, maxBytes: maxBytes}
 	if s.Head, s.Branch, err = c.addRepository(ctx, s, "."); err != nil {
 		return nil, err
 	}
-	if err := c.check(ctx, s, maxBytes); err != nil {
+	if err := c.check(ctx, s); err != nil {
 		return nil, err
 	}
 	s.SHA256, err = digest(ctx, root, s.names)
@@ -98,8 +101,9 @@ func (s *Snapshot) Items() []remote.Item {
 type collector struct {
 	root string
 	// names holds files, links and the directories above them.
-	names   map[string]fs.FileInfo
-	secrets []string
+	names    map[string]fs.FileInfo
+	secrets  []string
+	maxBytes int64
 }
 
 // addRepository adds the files of the repository at rel and a small repository
@@ -165,9 +169,16 @@ func (c *collector) addRepository(ctx context.Context, s *Snapshot, rel string) 
 	if err != nil {
 		return "", "", err
 	}
-	if head, branch, err = g.copyCommit(ctx, target, index); err != nil {
+	// All repositories share the limit.
+	left := c.maxBytes - s.packed
+	head, branch, packed, err := g.copyCommit(ctx, target, index, left)
+	if errors.Is(err, errLimit) {
+		return "", "", fmt.Errorf("%w: the files of the current commit and the index in %s take more than the limit of %d bytes, also when they are not on disk. Raise --max-bytes", ErrTooLarge, g.dir, c.maxBytes)
+	}
+	if err != nil {
 		return "", "", err
 	}
+	s.packed += packed
 	s.git = append(s.git, remote.Item{Name: filepath.Join(rel, ".git"), Path: filepath.Join(target, ".git")})
 	for _, name := range nested {
 		if _, _, err := c.addRepository(ctx, s, name); err != nil {
@@ -204,7 +215,7 @@ func (c *collector) add(name string) (fs.FileInfo, error) {
 }
 
 // check refuses files that should not be sent and completes s.
-func (c *collector) check(ctx context.Context, s *Snapshot, maxBytes int64) error {
+func (c *collector) check(ctx context.Context, s *Snapshot) error {
 	if len(c.secrets) > 0 {
 		return fmt.Errorf("%w: %s. Ignore them, for example in .git/info/exclude, or `git add` them to include them", ErrSecretFiles, list(c.secrets))
 	}
@@ -231,11 +242,11 @@ func (c *collector) check(ctx context.Context, s *Snapshot, maxBytes int64) erro
 		}
 	}
 	slices.Sort(s.names)
-	if s.Bytes > maxBytes {
+	if s.Bytes+s.packed > c.maxBytes {
 		slices.SortFunc(files, func(a, b string) int {
 			return int(c.names[b].Size() - c.names[a].Size())
 		})
-		return fmt.Errorf("%w: %d bytes, the limit is %d. The largest files are %s. Ignore what is not needed or raise --max-bytes", ErrTooLarge, s.Bytes, maxBytes, list(files))
+		return fmt.Errorf("%w: %d bytes of files and %d bytes of Git objects, the limit is %d. The largest files are %s. Ignore what is not needed or raise --max-bytes", ErrTooLarge, s.Bytes, s.packed, c.maxBytes, list(files))
 	}
 	slices.Sort(pointers)
 	var missing []string
@@ -373,18 +384,22 @@ func Receive(ctx context.Context, r io.Reader, out, want string) (string, error)
 	defer lock.Close()
 	err = func() error {
 		r := bufio.NewReaderSize(r, 1<<20)
-		if err := remote.Unpack(ctx, r, partial, true); err != nil {
+		tree := filepath.Join(partial, partialTree)
+		if err := os.Mkdir(tree, 0o700); err != nil {
+			return err
+		}
+		if err := remote.Unpack(ctx, r, tree, true); err != nil {
 			return fmt.Errorf("receive files: %w", err)
 		}
 		var names []string
-		err := filepath.WalkDir(partial, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || path == partial {
+		err := filepath.WalkDir(tree, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || path == tree {
 				return err
 			}
 			if d.Name() == ".git" {
 				return fs.SkipDir
 			}
-			name, err := filepath.Rel(partial, path)
+			name, err := filepath.Rel(tree, path)
 			names = append(names, name)
 			return err
 		})
@@ -392,35 +407,37 @@ func Receive(ctx context.Context, r io.Reader, out, want string) (string, error)
 			return err
 		}
 		slices.Sort(names)
-		got, err := digest(ctx, partial, names)
+		got, err := digest(ctx, tree, names)
 		if err != nil {
 			return err
 		}
 		if got != want {
 			return fmt.Errorf("%w: files changed meanwhile, try again", ErrChanged)
 		}
-		return os.Rename(partial, out)
+		return os.Rename(tree, out)
 	}()
-	if err != nil {
-		return "", errors.Join(err, session.RemoveDirForce(partial))
+	if err = errors.Join(err, session.RemoveDirForce(partial)); err != nil {
+		return "", err
 	}
 	return out, nil
 }
 
+// A partial directory holds the marker and the tree that becomes the copy. The
+// marker tells it from a directory of somebody else with the same name.
+const (
+	partialMarker = "kottos-snapshot"
+	partialTree   = "tree"
+)
+
 // newPartial creates and locks the directory in which out is prepared. It
-// replaces what a killed process or a restart of the machine has left there.
+// replaces what a killed process or a restart of the machine has left there,
+// and nothing else.
 func newPartial(out string) (string, *os.File, error) {
 	partial := filepath.Join(filepath.Dir(out), "."+filepath.Base(out)+".kottos-partial")
 	busy := fmt.Errorf("%w: another copy to %s is in progress", session.ErrInvalidOption, out)
-	if old, err := session.LockDir(partial); err == nil {
-		err = session.RemoveDirForce(partial)
-		_ = old.Close()
-		if err != nil {
-			return "", nil, err
-		}
-	} else if errors.Is(err, syscall.EWOULDBLOCK) {
+	if err := removeLeftover(partial); errors.Is(err, syscall.EWOULDBLOCK) {
 		return "", nil, busy
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	} else if err != nil {
 		return "", nil, err
 	}
 	if err := os.Mkdir(partial, 0o700); errors.Is(err, fs.ErrExist) {
@@ -437,9 +454,62 @@ func newPartial(out string) (string, *os.File, error) {
 	if err == nil {
 		var now fs.FileInfo
 		if now, err = os.Lstat(partial); err == nil && os.SameFile(locked, now) {
+			if err := os.WriteFile(filepath.Join(partial, partialMarker), nil, 0o600); err != nil {
+				_ = lock.Close()
+				return "", nil, errors.Join(err, os.Remove(partial))
+			}
 			return partial, lock, nil
 		}
 	}
 	_ = lock.Close()
 	return "", nil, busy
+}
+
+// removeLeftover removes an abandoned partial directory. An empty one comes
+// from a process that was killed before it wrote the marker.
+func removeLeftover(partial string) error {
+	info, err := os.Lstat(partial)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	foreign := fmt.Errorf("%w: %s is in the way and was not created by kottos", session.ErrInvalidOption, partial)
+	if !info.IsDir() {
+		return foreign
+	}
+	lock, err := session.LockDir(partial)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	entries, err := os.ReadDir(partial)
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return os.Remove(partial)
+	}
+	marked := false
+	for _, e := range entries {
+		switch {
+		case e.Name() == partialMarker && e.Type().IsRegular():
+			marked = true
+		case e.Name() == partialTree && e.IsDir():
+		default:
+			return foreign
+		}
+	}
+	if !marked {
+		return foreign
+	}
+	// The marker goes last, so that an interrupted removal can be repeated.
+	if err := session.RemoveDirForce(filepath.Join(partial, partialTree)); err != nil {
+		return err
+	}
+	return session.RemoveDirForce(partial)
 }

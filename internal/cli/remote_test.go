@@ -803,7 +803,7 @@ func TestHostSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.waitUntil("the transfer to start", func() bool {
-			found, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".*", "big"))
+			found, _ := filepath.Glob(filepath.Join(filepath.Dir(target), ".*", "tree", "big"))
 			return len(found) == 1
 		})
 		interrupt(client.Process)

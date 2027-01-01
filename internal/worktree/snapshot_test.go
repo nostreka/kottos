@@ -1,8 +1,10 @@
 package worktree
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"io/fs"
@@ -132,6 +134,7 @@ func TestCopyHasTheFilesAsTheyAre(t *testing.T) {
 	root := newRepository(t, map[string]string{
 		".gitignore": "ignored/\n*.log\n", "kept": "1", "changed": "old", "deleted": "x", "staged": "old",
 		"was-file": "x", "was-dir/a": "x", "tool": "#!/bin/sh\n", "forced.log": "tracked although ignored",
+		"re-added": "x", "re-added-empty": "",
 	})
 	runGit(t, root, "add", "-f", "forced.log")
 	commit(t, root)
@@ -141,7 +144,13 @@ func TestCopyHasTheFilesAsTheyAre(t *testing.T) {
 		"ignored/big": "no", "trace.log": "no", "read-only": "r", "meant": "to be added",
 	})
 	runGit(t, root, "add", "staged")
-	runGit(t, root, "add", "-N", "meant")
+	write(t, root, map[string]string{"staged-empty": "", "[a]*": "pattern", "meant-tool": "x"})
+	if err := os.Chmod(filepath.Join(root, "meant-tool"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "add", "staged-empty")
+	runGit(t, root, "rm", "-q", "--cached", "re-added", "re-added-empty")
+	runGit(t, root, "--literal-pathspecs", "add", "-N", "meant", "meant-tool", "[a]*", "re-added", "re-added-empty")
 	write(t, root, map[string]string{"staged": "after the index"})
 	for _, name := range []string{"deleted", "was-file", "was-dir/a", "was-dir"} {
 		if err := os.Remove(filepath.Join(root, name)); err != nil {
@@ -156,7 +165,15 @@ func TestCopyHasTheFilesAsTheyAre(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	status := runGit(t, root, "--no-optional-locks", "status", "--porcelain")
+	gitView := func(dir string) string {
+		return strings.Join([]string{
+			runGit(t, dir, "--no-optional-locks", "status", "--porcelain=v2", "--branch"),
+			runGit(t, dir, "--no-optional-locks", "diff", "--cached"),
+			runGit(t, dir, "--no-optional-locks", "diff"),
+			runGit(t, dir, "ls-files", "--stage"),
+		}, "\n---\n")
+	}
+	want := gitView(root)
 
 	s, out := copyOf(t, filepath.Join(root, "elsewhere"))
 	if s.Source != root || s.Path != out || s.Branch != "main" || s.Head != runGit(t, root, "rev-parse", "HEAD") {
@@ -187,9 +204,8 @@ func TestCopyHasTheFilesAsTheyAre(t *testing.T) {
 	if got := runGit(t, out, "rev-parse", "HEAD"); got != s.Head {
 		t.Errorf("HEAD: %s, want %s", got, s.Head)
 	}
-	got := strings.ReplaceAll(runGit(t, out, "status", "--porcelain"), "AM meant", " A meant")
-	if got != status {
-		t.Errorf("status:\n%s\nwant:\n%s", got, status)
+	if got := gitView(out); got != want {
+		t.Errorf("Git in the copy:\n%s\nwant:\n%s", got, want)
 	}
 	runGit(t, out, "fsck", "--strict")
 }
@@ -236,6 +252,12 @@ func TestCopyWithoutCommitDetachedAndSparse(t *testing.T) {
 		t.Errorf("unexpected snapshot %+v", s)
 	}
 	expectMissing(t, out, "left-out")
+	if cmd := exec.Command("git", "-C", out, "symbolic-ref", "-q", "HEAD"); cmd.Run() == nil {
+		t.Error("HEAD of the copy is on a branch")
+	}
+	if branches := runGit(t, out, "for-each-ref"); branches != "" {
+		t.Errorf("the copy has branches:\n%s", branches)
+	}
 	if status := runGit(t, out, "status", "--porcelain"); status != "" {
 		t.Errorf("status of a sparse checkout:\n%s", status)
 	}
@@ -331,11 +353,72 @@ func TestRefusals(t *testing.T) {
 		if !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), `are "large"`) {
 			t.Errorf("got %v", err)
 		}
+
+		// Git objects count too, also of files that are not on disk and in
+		// repositories inside the worktree.
+		random := make([]byte, 300_000)
+		_, _ = rand.Read(random)
+		nested := newRepository(t, map[string]string{"large": string(random)})
+		root = newRepository(t, map[string]string{"large": string(random)})
+		runGit(t, root, "clone", "-q", nested, "nested")
+		for _, name := range []string{"large", "nested/large"} {
+			if err := os.Remove(filepath.Join(root, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for limit, want := range map[int64]string{200_000: "current commit", 500_000: "nested", 700_000: ""} {
+			s, err := Take(context.Background(), root, limit)
+			if want == "" {
+				if err != nil {
+					t.Errorf("limit %d: %v", limit, err)
+				} else {
+					s.Close()
+				}
+			} else if !errors.Is(err, ErrTooLarge) || !strings.Contains(err.Error(), want) {
+				t.Errorf("limit %d: got %v, want %q", limit, err, want)
+			}
+		}
 	})
 	t.Run("no worktree", func(t *testing.T) {
 		dir := t.TempDir()
 		expect(t, dir, ErrNotWorktree, dir)
 	})
+}
+
+func TestNothingToCopySendsNothingElse(t *testing.T) {
+	root := newRepository(t, map[string]string{"only": "1"})
+	runGit(t, root, "config", "http.extraHeader", "Authorization: private")
+	write(t, root, map[string]string{".git/info/exclude": ".env\n", ".env": "private"})
+	if err := os.Remove(filepath.Join(root, "only")); err != nil {
+		t.Fatal(err)
+	}
+	s, err := take(t, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream bytes.Buffer
+	if err := remote.Pack(context.Background(), &stream, s.Items()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stream.String(), "private") {
+		t.Error("the stream has an ignored file or the Git settings")
+	}
+	for tr := tar.NewReader(bytes.NewReader(stream.Bytes())); ; {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(hdr.Name, ".git/") {
+			t.Errorf("unexpected entry %q", hdr.Name)
+		}
+	}
+	_, out := copyOf(t, root)
+	if got := runGit(t, out, "status", "--porcelain"); got != "D only" {
+		t.Errorf("status: %q", got)
+	}
 }
 
 func TestIncompleteCopyIsRemoved(t *testing.T) {
@@ -379,7 +462,7 @@ func TestIncompleteCopyIsRemoved(t *testing.T) {
 
 	// What a killed process left is replaced, and a copy in progress is not.
 	partial := filepath.Join(parent, ".copy.kottos-partial")
-	write(t, partial, map[string]string{"old": "x"})
+	write(t, partial, map[string]string{partialMarker: "", "tree/old": "x"})
 	lock, err := session.LockDir(partial)
 	if err != nil {
 		t.Fatal(err)
@@ -391,7 +474,7 @@ func TestIncompleteCopyIsRemoved(t *testing.T) {
 	if err := receive(); err == nil || !strings.Contains(err.Error(), "in progress") {
 		t.Errorf("parallel copy: %v", err)
 	}
-	if got := read(t, filepath.Join(partial, "old")); got != "x" {
+	if got := read(t, filepath.Join(partial, "tree/old")); got != "x" {
 		t.Error("the copy in progress was touched")
 	}
 	_ = lock.Close()
@@ -401,5 +484,32 @@ func TestIncompleteCopyIsRemoved(t *testing.T) {
 	expectMissing(t, out, "old")
 	if err := receive(); !errors.Is(err, session.ErrInvalidOption) {
 		t.Errorf("existing directory: %v", err)
+	}
+
+	// Anything else with that name belongs to somebody else.
+	for what, files := range map[string]map[string]string{
+		"file":                {".copy.kottos-partial": "mine"},
+		"directory":           {".copy.kottos-partial/mine": "mine"},
+		"tree without marker": {".copy.kottos-partial/tree/mine": "mine"},
+		"marker and more":     {".copy.kottos-partial/" + partialMarker: "", ".copy.kottos-partial/mine": "mine"},
+	} {
+		parent := t.TempDir()
+		write(t, parent, files)
+		before := state(t, parent)
+		_, err := Receive(context.Background(), bytes.NewReader(stream.Bytes()), filepath.Join(parent, "copy"), s.SHA256)
+		if !errors.Is(err, session.ErrInvalidOption) || !strings.Contains(err.Error(), "in the way") {
+			t.Errorf("%s: %v", what, err)
+		}
+		if state(t, parent) != before {
+			t.Errorf("%s: it was changed", what)
+		}
+	}
+	// A process killed right at the start leaves an empty directory.
+	parent = t.TempDir()
+	if err := os.Mkdir(filepath.Join(parent, ".copy.kottos-partial"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Receive(context.Background(), bytes.NewReader(stream.Bytes()), filepath.Join(parent, "copy"), s.SHA256); err != nil {
+		t.Errorf("empty leftover: %v", err)
 	}
 }
