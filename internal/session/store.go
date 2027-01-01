@@ -78,6 +78,7 @@ type store struct {
 	db         *sql.DB
 	imagesDir  string
 	uploadsDir string
+	cachesDir  string
 }
 
 func openStore(dbPath string) (*store, error) {
@@ -98,7 +99,7 @@ func openStore(dbPath string) (*store, error) {
 				return err
 			}
 		}
-		if _, err := db.Exec(schemaSQL + imagesSchemaSQL); err != nil {
+		if _, err := db.Exec(schemaSQL + imagesSchemaSQL + cachesSchemaSQL); err != nil {
 			return err
 		}
 		return migrateSchema(db)
@@ -109,7 +110,12 @@ func openStore(dbPath string) (*store, error) {
 	}
 
 	stateDir := filepath.Dir(dbPath)
-	return &store{db: db, imagesDir: filepath.Join(stateDir, "images"), uploadsDir: filepath.Join(stateDir, "uploads")}, nil
+	return &store{
+		db:         db,
+		imagesDir:  filepath.Join(stateDir, "images"),
+		uploadsDir: filepath.Join(stateDir, "uploads"),
+		cachesDir:  filepath.Join(stateDir, "caches"),
+	}, nil
 }
 
 func isSQLiteBusy(err error) bool {

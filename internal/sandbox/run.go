@@ -50,6 +50,8 @@ type Run struct {
 	Dir string
 	// Scratch is an empty directory on disk for /tmp and the home directory.
 	Scratch string
+	// Cache becomes ~/.cache. Without one, nothing stays for later runs.
+	Cache string
 	// Env holds additional variables.
 	Env map[string]string
 	// SameOutput maps commands to what they have to print before Command runs.
@@ -222,9 +224,25 @@ func (r *Run) bwrapArgs() ([]string, error) {
 		}
 		args = append(args, "--ro-bind", real, real)
 	}
+	cache := filepath.Join(homePath, ".cache")
+	if r.Cache != "" {
+		args = append(args, "--bind", r.Cache, cache)
+		cargo, err := r.cargoArgs()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, cargo...)
+	}
 	args = append(args, "--bind", r.Tree, r.Path, "--chdir", filepath.Join(r.Path, r.Dir))
 
 	env := map[string]string{"PATH": os.Getenv("PATH"), "HOME": homePath, "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+	// Most tools use ~/.cache anyway. These keep their downloads elsewhere.
+	for name, dir := range map[string]string{
+		"GOMODCACHE": "go-mod", "npm_config_cache": "npm",
+		"pnpm_config_store_dir": "pnpm-store", "BUN_INSTALL_CACHE_DIR": "bun",
+	} {
+		env[name] = filepath.Join(cache, dir)
+	}
 	if u, err := user.Current(); err == nil {
 		env["USER"], env["LOGNAME"] = u.Username, u.Username
 	}
@@ -236,6 +254,31 @@ func (r *Run) bwrapArgs() ([]string, error) {
 			return nil, fmt.Errorf("%w: invalid variable %q", ErrDenied, name)
 		}
 		args = append(args, "--setenv", name, value)
+	}
+	return args, nil
+}
+
+// cargoArgs keeps the downloads of Cargo in the cache. The rest of ~/.cargo holds
+// credentials and settings, which must not reach later runs. Runs at the same
+// time also need the same lock files.
+func (r *Run) cargoArgs() ([]string, error) {
+	var args []string
+	bind := func(name string) {
+		args = append(args, "--bind", filepath.Join(r.Cache, "cargo", name), filepath.Join(homePath, ".cargo", name))
+	}
+	for _, name := range []string{"registry", "git"} {
+		if err := os.MkdirAll(filepath.Join(r.Cache, "cargo", name), 0o700); err != nil {
+			return nil, err
+		}
+		bind(name)
+	}
+	for _, name := range []string{".package-cache", ".package-cache-mutate"} {
+		file, err := os.OpenFile(filepath.Join(r.Cache, "cargo", name), os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		_ = file.Close()
+		bind(name)
 	}
 	return args, nil
 }
