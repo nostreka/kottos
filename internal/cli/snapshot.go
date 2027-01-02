@@ -54,6 +54,9 @@ func (c hostClient) snapshot(ctx context.Context) (jsonEnvelope, error) {
 		return jsonEnvelope{}, err
 	}
 	defer s.Close()
+	if err := checkSend(ctx, c.host, s, nil); err != nil {
+		return jsonEnvelope{}, err
+	}
 	c.items = s.Items()
 	env, err := c.call(ctx, c.cmd, parsedFlags{Out: c.flags.Out, Digest: s.SHA256}, nil)
 	if err != nil {

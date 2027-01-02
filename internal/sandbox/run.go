@@ -58,6 +58,8 @@ type Run struct {
 	SameOutput []Output
 	// ToolDirs are made readable, besides the directories of the system.
 	ToolDirs []string
+	// Resources are limits for all processes together.
+	Resources profile.Resources
 }
 
 // Output is what a command prints, such as the version of a tool.
@@ -109,7 +111,7 @@ func (r *Run) Execute(ctx context.Context, stdout, stderr io.Writer) (*RunResult
 	if err != nil {
 		return nil, fmt.Errorf("%w: bubblewrap (bwrap) is required on Linux: %v", ErrUnavailable, err)
 	}
-	command, err := resourceCommand(profile.Resources{})
+	command, err := resourceCommand(r.Resources)
 	if err != nil {
 		return nil, err
 	}

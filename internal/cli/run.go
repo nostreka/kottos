@@ -161,6 +161,9 @@ type runPlace struct {
 	upload   *session.Upload
 	toolDirs []string
 	limits   sandbox.CacheLimits
+	run      sandbox.RunLimits
+	// slot is nil when the number of runs has no limit.
+	slot *os.File
 	// cache is nil for a run without one. used describes it.
 	cache *session.OpenedCache
 	used  *runCache
@@ -176,12 +179,21 @@ func openPlace(ctx context.Context, flags parsedFlags) (*runPlace, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &runPlace{mgr: mgr, toolDirs: policy.ToolDirs, limits: policy.Cache.WithDefaults()}
+	p := &runPlace{mgr: mgr, toolDirs: policy.ToolDirs, limits: policy.Cache.WithDefaults(), run: policy.Run}
 	if p.upload, err = mgr.NewUpload(ctx); err != nil {
 		_ = mgr.CloseStore()
 		return nil, err
 	}
 	return p, nil
+}
+
+// openSlot takes the place of a run when their number is limited. Everything
+// that costs time comes after it.
+func (p *runPlace) openSlot(ctx context.Context, requestID string) (err error) {
+	if p.run.MaxConcurrent > 0 {
+		p.slot, err = p.mgr.AcquireRunSlot(ctx, requestID, p.run.MaxConcurrent)
+	}
+	return err
 }
 
 // openCache makes room on the disk and opens the cache of the request. It fails
@@ -208,14 +220,21 @@ func (p *runPlace) openCache(ctx context.Context, req *runRequest, owner string)
 	return nil
 }
 
-// release gives up the files and the cache, unless another process has
+// release gives up the files, the cache and the place, unless another process has
 // inherited their locks.
 func (p *runPlace) release() {
 	p.upload.Release()
 	if p.cache != nil {
 		p.cache.Close()
 	}
+	p.closeSlot()
 	_ = p.mgr.CloseStore()
+}
+
+func (p *runPlace) closeSlot() {
+	if p.slot != nil {
+		_ = p.slot.Close()
+	}
 }
 
 // finish is release after the command has ended. It keeps the caches within
@@ -227,6 +246,7 @@ func (p *runPlace) finish() {
 		// Also after an interrupted run. What fails here is done by the next one.
 		_, _ = p.mgr.GCCaches(context.Background(), p.limits)
 	}
+	p.closeSlot()
 	_ = p.mgr.CloseStore()
 }
 
@@ -237,6 +257,7 @@ func (req *runRequest) execute(ctx context.Context, p *runPlace, stdout, stderr 
 	run := sandbox.Run{
 		Command: req.Command, Path: req.Path, Dir: req.Dir, Env: req.Env, SameOutput: req.SameOutput,
 		Tree: p.tree(), Scratch: filepath.Join(p.upload.Dir, "tmp"), ToolDirs: p.toolDirs,
+		Resources: p.run.Resources,
 	}
 	if p.cache != nil {
 		run.Cache = p.cache.Dir
@@ -244,11 +265,15 @@ func (req *runRequest) execute(ctx context.Context, p *runPlace, stdout, stderr 
 	if err := os.Mkdir(run.Scratch, 0o700); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
+	timeout := req.Timeout
+	if limit := time.Duration(p.run.MaxTimeoutSeconds) * time.Second; limit > 0 {
+		timeout = min(timeout, limit)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := run.Execute(ctx, stdout, stderr)
 	if errors.Is(err, context.DeadlineExceeded) {
-		return nil, fmt.Errorf("%w of %s", sandbox.ErrRunTimeout, req.Timeout)
+		return nil, fmt.Errorf("%w of %s", sandbox.ErrRunTimeout, timeout)
 	}
 	if err != nil {
 		return nil, err
@@ -299,6 +324,9 @@ func runHere(ctx context.Context, flags parsedFlags, reqID string, streams IO) i
 			return nil, err
 		}
 		defer place.finish()
+		if err := place.openSlot(ctx, reqID); err != nil {
+			return nil, err
+		}
 		if err := place.openCache(ctx, req, flags.Owner); err != nil {
 			return nil, err
 		}
@@ -337,6 +365,9 @@ func (c hostClient) remoteRun(ctx context.Context) (*commandRun, error) {
 			return nil, err
 		}
 		defer s.Close()
+		if err := checkSend(ctx, c.host, s, req); err != nil {
+			return nil, err
+		}
 		header, err := json.Marshal(req)
 		if err != nil {
 			return nil, err

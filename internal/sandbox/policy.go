@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -55,9 +57,40 @@ type Policy struct {
 	MaxEvidenceTTLSeconds int `json:"max_evidence_ttl_seconds,omitempty"`
 	// Cache limits what runs keep for later ones.
 	Cache CacheLimits `json:"cache,omitzero"`
+	// Run limits the commands of `kottos run` on this machine.
+	Run RunLimits `json:"run,omitzero"`
+	// Send limits what leaves this machine with --host. Without it, everything may.
+	Send *SendLimits `json:"send,omitempty"`
 
 	// SourcePath is the resolved path of the loaded file.
 	SourcePath string `json:"-"`
+}
+
+// RunLimits bounds the commands of `kottos run`. Zero values set no limit.
+type RunLimits struct {
+	// MaxConcurrent is how many run at the same time.
+	MaxConcurrent int `json:"max_concurrent,omitempty"`
+	// Resources hold for all processes of one command together.
+	Resources profile.Resources `json:"resources,omitzero"`
+	// MaxTimeoutSeconds shortens the time limit of a command.
+	MaxTimeoutSeconds int `json:"max_timeout_seconds,omitempty"`
+}
+
+// SendLimits lists where worktrees may go and which ones.
+type SendLimits struct {
+	// Hosts are destinations as in --host.
+	Hosts []string `json:"hosts"`
+	// Projects are addresses of Git remotes like github.com/owner/name. A * stands
+	// for any text without a slash.
+	Projects []string `json:"projects"`
+}
+
+// AllowsProject reports whether the files of a project may be sent.
+func (l *SendLimits) AllowsProject(project string) bool {
+	return slices.ContainsFunc(l.Projects, func(pattern string) bool {
+		ok, _ := path.Match(pattern, project)
+		return ok
+	})
 }
 
 // CacheLimits bounds the caches of a state directory. Zero values stand for the
@@ -170,6 +203,22 @@ func (p *Policy) validate() error {
 	}
 	if c := p.Cache; c.MaxBytes < 0 || c.MaxAgeSeconds < 0 || c.MaxAgeSeconds > maxCacheAgeSeconds || c.MinFreePercent < 0 || c.MinFreePercent > 99 {
 		return fmt.Errorf("cache limits must be >= 0, with max_age_seconds up to %d and min_free_percent up to 99", maxCacheAgeSeconds)
+	}
+	if p.Run.MaxConcurrent < 0 || p.Run.MaxTimeoutSeconds < 0 {
+		return errors.New("run limits must be >= 0")
+	}
+	if err := p.Run.Resources.Validate(); err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
+	if p.Send != nil {
+		if len(p.Send.Hosts) == 0 || len(p.Send.Projects) == 0 {
+			return errors.New("send needs hosts and projects")
+		}
+		for _, pattern := range p.Send.Projects {
+			if _, err := path.Match(pattern, ""); err != nil {
+				return fmt.Errorf("send project %q: %w", pattern, err)
+			}
+		}
 	}
 	return p.Resources.Validate()
 }

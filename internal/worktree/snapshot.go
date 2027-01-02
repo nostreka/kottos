@@ -102,6 +102,20 @@ func (s *Snapshot) Items() []remote.Item {
 	return append([]remote.Item{{Name: ".", Path: s.Source, Files: s.names}}, s.git...)
 }
 
+// Projects names the repository of the worktree and those inside it, all of
+// which Items sends.
+func (s *Snapshot) Projects(ctx context.Context) ([]string, error) {
+	var projects []string
+	for _, item := range s.git {
+		project, err := Project(ctx, filepath.Join(s.Source, filepath.Dir(item.Name)))
+		if err != nil {
+			return nil, err
+		}
+		projects = append(projects, project)
+	}
+	return projects, nil
+}
+
 // collector gathers the files of a worktree and the repositories inside it.
 type collector struct {
 	root string
