@@ -56,6 +56,8 @@ func newRepository(t *testing.T, files map[string]string) string {
 		t.Fatal(err)
 	}
 	runGit(t, root, "init", "-q", "-b", "main")
+	// A commit starts maintenance in the background, whose files come and go.
+	runGit(t, root, "config", "maintenance.auto", "false")
 	write(t, root, files)
 	commit(t, root)
 	return root
