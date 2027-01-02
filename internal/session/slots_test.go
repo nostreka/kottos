@@ -445,13 +445,16 @@ func TestCloseDuringStartingRefusesWithoutReleasingResources(t *testing.T) {
 	for time.Now().Before(deadline) {
 		list, err := mgr.List(false)
 		if err == nil && len(list) == 1 && list[0].State == StateStarting {
-			starting = list[0]
-			break
+			// The session is listed shortly before its volume exists.
+			if _, err := os.Stat(list[0].VolumeDir); err == nil {
+				starting = list[0]
+				break
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if starting.ID == "" {
-		t.Fatalf("did not observe session in %q state during slow healthcheck", StateStarting)
+		t.Fatalf("did not observe session in %q state with its volume during slow healthcheck", StateStarting)
 	}
 
 	// Close during starting must be refused without deleting volume or releasing the slot.
