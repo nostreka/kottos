@@ -94,6 +94,8 @@ A profile only asks. The person running Kottos grants access in a policy file ou
 - `max_ttl_seconds`: Upper bound on session lifetime. Requests above it fail with `permission_denied`.
 - `default_evidence_ttl_seconds`: Default post-close evidence retention duration in seconds when `--evidence-ttl` is omitted (default: `3600`).
 - `cache`: Limits of the [cache](#cache) of `kottos run`.
+- `run`: [Limits](#limits-of-the-machine) of the commands of `kottos run`.
+- `send`: Which worktrees may [leave this machine](#what-may-leave-your-machine) with `--host`.
 - `max_evidence_ttl_seconds`: Upper bound on post-close evidence retention. Requests above it fail with `permission_denied`.
 
 Without a policy file only the defaults and the profile's own resource limits apply.
@@ -275,7 +277,32 @@ With `--json`, stdout has only the envelope and both outputs of the command go t
 
 The command needs no profile and no policy, because whoever can start it can sign in there anyway. It still gets a sandbox, which keeps accidents away from the account: a home directory with nothing but the cache, its own `/tmp` and no access to `/run`, other processes, `sudo`, container engines or files outside the copy. `/usr`, `/etc`, `/opt`, `/nix` and the `tool_dirs` of the [policy](#policy) are readable. The network is that of the machine. Programs that create user namespaces themselves, such as bubblewrap or the sandbox of a browser, may not work inside.
 
-The machine needs bubblewrap, cgroup v2 and a systemd user session. An SSH login starts one, but only `loginctl enable-linger <account>` keeps it, and with it the command, when the last connection is lost. Each run has a systemd scope of its own. `resources` in the policy does not apply to it. To limit an account as a whole, set `MemoryMax` or `CPUQuota` on its `user-<uid>.slice`.
+The machine needs bubblewrap, cgroup v2 and a systemd user session. An SSH login starts one, but only `loginctl enable-linger <account>` keeps it, and with it the command, when the last connection is lost. Each run has a systemd scope of its own. `resources` in the policy does not apply to it, `run` does. To limit an account as a whole, set `MemoryMax` or `CPUQuota` on its `user-<uid>.slice`.
+
+### Limits of the machine
+
+`run` in the [policy](#policy) of the machine that runs the commands limits them. Nothing is limited without it, except the time:
+
+```json
+"run": { "max_concurrent": 1, "resources": { "memory_mb": 16384, "cpus": 12, "processes": 4096 }, "max_timeout_seconds": 3600 }
+```
+
+- `max_concurrent`: How many commands run at the same time. Another one fails at once with `busy`, before it sends its files, and has not started. Its request ID can be used again. The place is free when the command and its cleanup have ended, also after a lost connection or when `kottos` was killed. A caller that stops sending its files loses the place after a minute.
+- `resources`: Limits for all processes of a command together. A command that needs more memory is killed and gives `run_failed`.
+- `max_timeout_seconds`: The longest time limit. It shortens a longer `--timeout`.
+
+### What may leave your machine
+
+`send` in the policy of your own machine keeps worktrees from being sent by mistake. It holds for `run` and `snapshot` with `--host`:
+
+```json
+"send": { "hosts": ["user@build-host"], "projects": ["github.com/example/*"] }
+```
+
+- `hosts`: The destinations, written as in `--host`.
+- `projects`: The addresses of the Git remote `origin` without protocol and `.git`. A `*` stands for any text without a slash. Repositories inside the worktree, such as submodules, have to match too. A repository without an `origin` goes by its place on your machine.
+
+Everything else fails with `permission_denied` before anything is sent. So do variables given with `--env` and commands that seem to hold a secret. New files that usually hold credentials are refused [anyway](#snapshots-of-a-worktree). Kottos always reads `send` from the default policy file, because `--policy` names a file on the host.
 
 ### Cache
 

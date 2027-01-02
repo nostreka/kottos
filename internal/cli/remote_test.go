@@ -315,7 +315,7 @@ func (h *testHost) onCaller(env string, args ...string) *exec.Cmd {
 	args = append(append([]string{}, h.enter...), args...)
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = h.dir
-	cmd.Env = append(os.Environ(), "PATH="+h.path("local-bin")+":"+os.Getenv("PATH"), "KOTTOS_STATE_DIR="+h.local, hostEnv+"="+hostName, env)
+	cmd.Env = append(os.Environ(), "PATH="+h.path("local-bin")+":"+os.Getenv("PATH"), "KOTTOS_STATE_DIR="+h.local, "XDG_CONFIG_HOME="+h.path("config"), hostEnv+"="+hostName, env)
 	return cmd
 }
 

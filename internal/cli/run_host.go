@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,9 +29,16 @@ const (
 	ownerOutputFD = 3
 	ownerUploadFD = 4
 	ownerCacheFD  = 5 // absent with --no-cache
+	// The place of the run comes last, when their number is limited. The owner
+	// keeps it until it ends.
+	ownerLastFD = 6
 
 	// maxRunOutput keeps a command that prints without end from filling the disk.
 	maxRunOutput = 1 << 30
+
+	// uploadStall is how long the files of a run may stop arriving. A caller that
+	// vanished without closing the connection must not keep its place.
+	uploadStall = time.Minute
 )
 
 // errRunLost means that nobody knows how a command ended.
@@ -47,6 +55,41 @@ type ownedRun struct {
 	CacheDir    string              `json:"cache_dir,omitempty"`
 	Cache       *runCache           `json:"cache,omitempty"`
 	CacheLimits sandbox.CacheLimits `json:"cache_limits"`
+	RunLimits   sandbox.RunLimits   `json:"run_limits"`
+}
+
+// arrivals notes when data arrives.
+type arrivals struct {
+	io.Reader
+	last atomic.Int64
+}
+
+func (a *arrivals) Read(p []byte) (int, error) {
+	n, err := a.Reader.Read(p)
+	a.last.Store(time.Now().UnixNano())
+	return n, err
+}
+
+// watch ends this process when nothing arrives for the given time. A read that
+// waits for a dead connection cannot be interrupted in another way. The next
+// command removes the files.
+func (a *arrivals) watch(stall time.Duration) (stop func()) {
+	a.last.Store(time.Now().UnixNano())
+	ticker, done := time.NewTicker(stall/10), make(chan struct{})
+	go func() {
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if time.Since(time.Unix(0, a.last.Load())) > stall {
+					os.Exit(1)
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 // serveRun answers run on the host. It starts the command unless the request ID
@@ -58,7 +101,8 @@ func serveRun(ctx context.Context, flags parsedFlags, reqID string, streams IO) 
 	err := func() error {
 		// Receive reads through the same buffer, so that nothing after the files
 		// gets lost in another one.
-		in := bufio.NewReaderSize(streams.In, worktree.ReceiveBuffer)
+		arriving := &arrivals{Reader: streams.In}
+		in := bufio.NewReaderSize(arriving, worktree.ReceiveBuffer)
 		var offset int64
 		var fingerprint string
 		var err error
@@ -66,7 +110,7 @@ func serveRun(ctx context.Context, flags parsedFlags, reqID string, streams IO) 
 			if offset, err = strconv.ParseInt(flags.Offset, 10, 64); err != nil || offset < 0 {
 				return fmt.Errorf("%w: offset %q", session.ErrInvalidOption, flags.Offset)
 			}
-		} else if fingerprint, err = startRun(ctx, flags, reqID, in); err != nil {
+		} else if fingerprint, err = startRun(ctx, flags, reqID, in, arriving); err != nil {
 			return err
 		}
 		mgr, err := openManager(flags.StateDir)
@@ -128,7 +172,7 @@ func followRun(ctx context.Context, record *session.RunRecord, offset int64, out
 
 // startRun receives a command with its files and hands it to an owner, unless
 // the request ID is taken. It returns the fingerprint of the request.
-func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Reader) (string, error) {
+func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Reader, arriving *arrivals) (string, error) {
 	header, err := in.ReadBytes('\n')
 	if err != nil {
 		return "", fmt.Errorf("receive request: %w", err)
@@ -142,13 +186,18 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 		return "", err
 	}
 	defer place.release() // The owner keeps the locks.
-	// A command that has started needs no more room to return its result.
+	// A command that has started needs no place and no more room to return its result.
 	if known, err := place.mgr.OpenRun(reqID, ""); err == nil {
 		_ = known.Output.Close()
+	} else if err := place.openSlot(ctx, reqID); err != nil {
+		return "", err
 	} else if err := place.openCache(ctx, &req, flags.Owner); err != nil {
 		return "", err
 	}
-	if _, err := worktree.Receive(ctx, in, place.tree(), flags.Digest); err != nil {
+	stop := arriving.watch(uploadStall)
+	_, err = worktree.Receive(ctx, in, place.tree(), flags.Digest)
+	stop()
+	if err != nil {
 		return "", err
 	}
 	req.Source.SHA256 = flags.Digest // which Receive has checked
@@ -159,12 +208,15 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 
 	owned := ownedRun{
 		RequestID: reqID, StateDir: place.mgr.StateDir, UploadDir: place.upload.Dir, ToolDirs: place.toolDirs, Request: req,
-		Cache: place.used, CacheLimits: place.limits,
+		Cache: place.used, CacheLimits: place.limits, RunLimits: place.run,
 	}
 	locks := []*os.File{place.upload.Lock()}
 	if place.cache != nil {
 		owned.CacheDir = place.cache.Dir
 		locks = append(locks, place.cache.Lock())
+	}
+	if place.slot != nil {
+		locks = append(locks, place.slot)
 	}
 	config, err := json.Marshal(owned)
 	if err != nil {
@@ -203,9 +255,9 @@ func startRun(ctx context.Context, flags parsedFlags, reqID string, in *bufio.Re
 // ownRun is the owner of a run. It ends with the command.
 func ownRun(ctx context.Context, stdin io.Reader) int {
 	// The command must not inherit the locks.
-	syscall.CloseOnExec(ownerOutputFD)
-	syscall.CloseOnExec(ownerUploadFD)
-	syscall.CloseOnExec(ownerCacheFD)
+	for fd := ownerOutputFD; fd <= ownerLastFD; fd++ {
+		syscall.CloseOnExec(fd)
+	}
 	output := &runOutputFile{file: os.NewFile(ownerOutputFD, "output")}
 	lock := os.NewFile(ownerUploadFD, "upload")
 	var config ownedRun
@@ -219,7 +271,7 @@ func ownRun(ctx context.Context, stdin io.Reader) int {
 		}
 		place := &runPlace{
 			mgr: mgr, upload: mgr.AdoptUpload(config.UploadDir, lock), toolDirs: config.ToolDirs,
-			limits: config.CacheLimits, used: config.Cache,
+			limits: config.CacheLimits, used: config.Cache, run: config.RunLimits,
 		}
 		if config.CacheDir != "" {
 			place.cache = session.AdoptCache(config.CacheDir, os.NewFile(ownerCacheFD, "cache"))

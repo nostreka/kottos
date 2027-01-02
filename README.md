@@ -92,6 +92,10 @@ within limits of size, age and free disk space. See [Cache](docs/profile-contrac
 A lost connection does not stop the command. `run` reconnects, and with the same
 `--request-id` you can get the result later without running it twice.
 
+The machine can [limit](docs/profile-contract.md#limits-of-the-machine) how many
+commands run at once and what they use, and your own policy decides
+[which projects](docs/profile-contract.md#what-may-leave-your-machine) may be sent.
+
 See [Commands on a snapshot](docs/profile-contract.md#commands-on-a-snapshot). To
 keep a copy of the worktree and work in it yourself, use `snapshot`. `--host` is
 optional:
